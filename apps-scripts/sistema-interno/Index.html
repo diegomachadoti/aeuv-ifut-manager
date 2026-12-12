@@ -9197,10 +9197,10 @@
                 + 'data-idx="' + idxGlobal + '" title="Voltar esta punição para A cumprir">↩ Reverter</button>');
             }
           }
-          // Editar: só punições retroativas (as do JSON) e só para quem aprova (admin/diretoria).
-          if (r.retroativa && punicoes.podeAprovar) {
+          // Editar: qualquer punição (controle do Python ou retroativa), só para quem aprova (admin/diretoria).
+          if (punicoes.podeAprovar) {
             botoes.push('<button type="button" class="botao-apoio azul-claro acao-editar-punicao" '
-              + 'data-idx="' + idxGlobal + '" title="Editar punição retroativa">✏️ Editar</button>');
+              + 'data-idx="' + idxGlobal + '" title="Corrigir os dados desta punição">✏️ Editar</button>');
           }
           if (punicoes.podeExcluir) {
             botoes.push('<button type="button" class="botao-apoio perigo acao-excluir-punicao" '
@@ -9273,10 +9273,10 @@
      */
     function abrirEdicaoPunicaoRetroativa(idx, botaoOrigem) {
       var r = (punicoes.registros || [])[idx];
-      if (!r || !r.retroativa) return;
+      if (!r) return;
 
       // Guarda a chave original para o servidor localizar o registro.
-      var original = { nota: r.nota, punido: r.punido, artigo: r.artigo };
+      var original = { nota: r.nota, punido: r.punido, artigo: r.artigo, retroativa: Boolean(r.retroativa) };
 
       var modal = document.createElement('div');
       modal.className = 'modal-fin-overlay';
@@ -9285,15 +9285,17 @@
           + '<input type="' + (tipo || 'text') + '" id="' + id + '" value="' + escapar(valor || '') + '"></div>';
       }
       var partidasVal = (r.partidas === '-' || r.partidas === undefined || r.partidas === null) ? '' : r.partidas;
-      var tipoOpcoes = ['Atleta', 'Comissão técnica'].map(function (t) {
+      var tiposDisponiveis = ['Atleta', 'Comissão técnica', 'Equipe'];
+      if (r.tipo && tiposDisponiveis.indexOf(String(r.tipo)) === -1) tiposDisponiveis.push(String(r.tipo));
+      var tipoOpcoes = tiposDisponiveis.map(function (t) {
         return '<option value="' + t + '"' + (String(r.tipo) === t ? ' selected' : '') + '>' + t + '</option>';
       }).join('');
 
       modal.innerHTML = '<div class="modal-fin-caixa">'
-        + '<div class="modal-fin-cabecalho"><h3><span style="font-size:22px;">✏️</span> Editar punição retroativa</h3>'
+        + '<div class="modal-fin-cabecalho"><h3><span style="font-size:22px;">✏️</span> Editar punição' + (r.retroativa ? ' retroativa' : '') + '</h3>'
         + '<button type="button" class="modal-fin-fechar" id="btnFecharEdPun" title="Fechar">&times;</button></div>'
         + '<form id="formEdicaoPunicao" class="fin-grupo-campos">'
-        + '<div class="fin-linha-2">' + campo('edpNota', 'Nota *', r.nota) + campo('edpAtleta', 'Atleta *', r.punido) + '</div>'
+        + '<div class="fin-linha-2">' + campo('edpNota', 'Nota *', r.nota) + campo('edpAtleta', 'Punido (nome do atleta ou da pessoa) *', r.punido) + '</div>'
         + '<div class="fin-linha-2">' + campo('edpEquipe', 'Equipe *', r.equipe)
         + '<div class="fin-campo"><label for="edpTipo">Tipo</label><select id="edpTipo">' + tipoOpcoes + '</select></div></div>'
         + '<div class="fin-linha-2">' + campo('edpArtigo', 'Artigo *', r.artigo)
@@ -9347,7 +9349,7 @@
             botao.disabled = false;
             aviso.innerHTML = '<span class="alerta">' + escapar(erro && erro.message ? erro.message : erro) + '</span>';
           })
-          .editarPunicaoRetroativa({ original: original, dados: dados });
+          .editarPunicao({ original: original, dados: dados });
       });
     }
 

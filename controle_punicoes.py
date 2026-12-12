@@ -112,6 +112,25 @@ def _secao_punicao(texto: str) -> list[str]:
     return linhas[inicio + 1:fim]
 
 
+RE_PESSOA_LINHA = re.compile(
+    r"^(?P<nome>[^➡\d(\[][^–—\-]{2,}?)\s+[–—-]\s+(?P<tipo>Atleta|Comiss[ãa]o t[ée]cnica|Dirigente)"
+    r"(?:\s*\(\s*camisa\s+(?P<camisa>[^)]+?)\s*\))?\s*$",
+    re.IGNORECASE)
+
+
+def _envolvido_da_linha(linha: str, equipe: str):
+    """Cria um Envolvido a partir de uma linha 'Nome – Atleta (camisa N)' da secao DA PUNIÇÃO."""
+    from sumula_disciplinar import Envolvido
+
+    achado = RE_PESSOA_LINHA.match(linha.replace("**", "").strip())
+    if not achado or not equipe:
+        return None
+    tipo = achado.group("tipo")
+    return Envolvido(equipe=equipe, tipo=tipo[0].upper() + tipo[1:].lower(),
+                     nome=achado.group("nome").strip(), camisa=(achado.group("camisa") or "").strip(),
+                     inferido=True)
+
+
 def extrair_punicoes(nota_txt: Path, sumula, competicao_padrao: str, cidade: str, modo: str) -> list[Punicao]:
     """Le a secao DA PUNIÇÃO e gera um registro por linha de decisao (➡️) com artigo."""
     import nota_pdf
@@ -146,6 +165,10 @@ def extrair_punicoes(nota_txt: Path, sumula, competicao_padrao: str, cidade: str
             continue
         decisao = limpa.startswith("➡")
         envolvido = citado(limpa)
+        if not decisao and envolvido is None:
+            # Pessoa que nao esta na lista de envolvidos da sumula (ex.: ocorrencia extra-campo):
+            # le "Nome – Atleta (camisa 11)" direto da nota para nao punir a equipe no lugar do atleta.
+            envolvido = _envolvido_da_linha(limpa, equipe_atual)
         if not decisao:
             normal = re.sub(r"^\d+\s*", "", normalize_text(limpa))
             time = next((t for t in equipes if normalize_text(t) and normalize_text(t) in normal), "")

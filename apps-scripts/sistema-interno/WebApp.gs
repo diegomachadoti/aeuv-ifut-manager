@@ -1,4 +1,4 @@
-﻿/******************************************************
+/******************************************************
  * SISTEMA INTERNO AEUV
  * Projeto independente
  *
@@ -17097,4 +17097,131 @@ function abaAssociados_() {
   }
 
   return aba;
+}
+
+/**
+ * Edita uma punição, seja ela do controle do Python (TXT) ou retroativa (JSON).
+ * Só admin e diretoria. Serve para corrigir dados que vieram errados, por exemplo
+ * uma punição lançada com o nome da equipe no lugar do nome do atleta.
+ *
+ * No TXT, só a linha da punição é reescrita (preservando o alinhamento das
+ * colunas) e a aprovação antiga é descartada se a identidade (nota + punido +
+ * artigo) mudar. Se a nota for regerada pela automação Python, a linha volta ao
+ * que está no texto da nota; por isso, corrija também o TXT da nota quando for o caso.
+ * @param {Object} payload  { original: {nota,punido,artigo,retroativa}, dados: {campos novos} }
+ * @return {{sucesso: boolean, mensagem: string}}
+ */
+function editarPunicao(payload) {
+  const sessao = identificarUsuario_();
+  if (!sessao.autorizado || (sessao.usuario.perfil !== 'admin' && sessao.usuario.perfil !== 'diretoria')) {
+    throw new Error('Você não tem permissão para editar punições.');
+  }
+
+  const original = (payload && payload.original) || {};
+  if (original.retroativa) {
+    return editarPunicaoRetroativa(payload);
+  }
+
+  const novos = (payload && payload.dados) || {};
+  const limpar = function (valor) {
+    return String(valor === null || valor === undefined ? '' : valor).replace(/[|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  };
+  const punido = limpar(novos.atleta || novos.punido);
+  const equipe = limpar(novos.equipe);
+  const artigo = limpar(novos.artigo);
+  const nota = limpar(novos.nota);
+  if (!punido || !equipe || !artigo || !nota) {
+    throw new Error('Preencha Nota, Punido, Equipe e Artigo.');
+  }
+
+  const partidasTxt = limpar(novos.partidas);
+  if (partidasTxt !== '' && partidasTxt !== '-' && !/^\d+$/.test(partidasTxt)) {
+    throw new Error('Suspensão (partidas) deve ser um número inteiro maior ou igual a zero, ou vazio.');
+  }
+
+  const chaveOriginal = chavePunicao_(original);
+  const chaveNova = chavePunicao_({ nota: nota, punido: punido, artigo: artigo });
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const arquivo = arquivoPunicoes_();
+    const conteudo = arquivo.getBlob().getDataAsString('UTF-8');
+    const linhas = conteudo.split(/\r?\n/);
+
+    const lerLinha = function (linha) {
+      const brutos = linha.split('|');
+      const celulas = brutos.map(function (c) { return c.trim(); });
+      const ehDado = celulas.length === PUNICOES_COLUNAS.length && celulas[0] && celulas[0].indexOf('NOTA') !== 0;
+      if (!ehDado) return null;
+      const reg = {};
+      PUNICOES_COLUNAS.forEach(function (campo, i) { reg[campo] = celulas[i]; });
+      return { brutos: brutos, reg: reg };
+    };
+
+    let indice = -1;
+    linhas.forEach(function (linha, i) {
+      const lida = lerLinha(linha);
+      if (!lida) return;
+      const chave = chavePunicao_(lida.reg);
+      if (indice === -1 && chave === chaveOriginal) {
+        indice = i;
+      } else if (chaveNova !== chaveOriginal && chave === chaveNova) {
+        throw new Error('Já existe outra punição com a mesma nota, punido e artigo. Revise os dados.');
+      }
+    });
+    if (indice === -1) {
+      throw new Error('Punição não encontrada no arquivo de controle. Recarregue a página.');
+    }
+
+    const lida = lerLinha(linhas[indice]);
+    const atual = lida.reg;
+    const campoOuAtual = function (chave, padrao) {
+      return novos[chave] === undefined || novos[chave] === null ? padrao : limpar(novos[chave]);
+    };
+    const valores = Object.assign({}, atual, {
+      nota: nota,
+      dataNota: campoOuAtual('data_nota', atual.dataNota) || atual.dataNota,
+      competicao: campoOuAtual('competicao', atual.competicao) || atual.competicao,
+      dataJogo: campoOuAtual('data_jogo', atual.dataJogo) || atual.dataJogo,
+      partida: campoOuAtual('partida', atual.partida) || atual.partida,
+      equipe: equipe,
+      punido: punido,
+      tipo: campoOuAtual('tipo', atual.tipo) || atual.tipo,
+      camisa: campoOuAtual('camisa', atual.camisa) || '-',
+      artigo: artigo,
+      partidas: partidasTxt === '' ? '-' : partidasTxt,
+      decisao: campoOuAtual('decisao', atual.decisao) || atual.decisao
+    });
+
+    // Reescreve a linha mantendo a largura de cada coluna quando o valor cabe.
+    const novosBrutos = lida.brutos.map(function (bruto, i) {
+      const valor = String(valores[PUNICOES_COLUNAS[i]] === undefined ? '' : valores[PUNICOES_COLUNAS[i]]);
+      const abre = /^ /.test(bruto) ? ' ' : '';
+      const fecha = / $/.test(bruto) ? ' ' : '';
+      const largura = bruto.length - abre.length - fecha.length;
+      let celula = valor;
+      while (celula.length < largura) celula += ' ';
+      return abre + celula + fecha;
+    });
+    linhas[indice] = novosBrutos.join('|').replace(/\s+$/, '');
+
+    arquivo.setContent(linhas.join('\n'));
+
+    // Se a identidade mudou, a aprovação antiga se refere a outra punição.
+    if (chaveNova !== chaveOriginal) {
+      const aprovacoes = lerAprovacoesPunicoes_();
+      if (aprovacoes[chaveOriginal]) {
+        delete aprovacoes[chaveOriginal];
+        gravarAprovacoesPunicoes_(aprovacoes);
+      }
+    }
+
+    return {
+      sucesso: true,
+      mensagem: 'Punição atualizada. Se a nota for regerada pela automação, corrija também o texto da nota.'
+    };
+  } finally {
+    lock.releaseLock();
+  }
 }
