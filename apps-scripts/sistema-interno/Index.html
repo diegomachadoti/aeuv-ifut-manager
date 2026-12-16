@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <base target="_top">
@@ -3225,7 +3225,7 @@
       solicitacoes: 'clipboard', sumulas: 'checkFile', punicoes: 'scale', notas: 'megaphone', equipes: 'shield',
       campeonato: 'trophy', campeonatos: 'trophy', 'times-campeonato': 'users', 'jogos-campeonato': 'table',
       'disciplina-campeonato': 'shield', 'sumula-campeonato': 'clipboard', financeiro: 'wallet',
-      'projecao-gastos': 'chart', atas: 'notebook', atletas: 'contact', associados: 'handshake',
+      'projecao-gastos': 'chart', recibos: 'file', atas: 'notebook', atletas: 'contact', associados: 'handshake',
       usuarios: 'users', administracao: 'settings', 'cadastros-administracao': 'settings', comandos: 'terminal'
     };
     function iconeSistema_(nome) {
@@ -3859,6 +3859,13 @@
         conteudo.innerHTML = cabecalho
           + '<div id="areaFinanceiro">' + blocoCarregando('statusFinanceiro') + '</div>';
         carregarFinanceiro();
+        return;
+      }
+
+      if (modulo.tipo === 'recibos') {
+        conteudo.innerHTML = cabecalho
+          + '<div id="areaRecibos">' + blocoCarregando('statusRecibos') + '</div>';
+        carregarRecibos();
         return;
       }
 
@@ -12390,7 +12397,11 @@
           ? '<span class="pilula pendente">' + r.pendencias + ' pendente' + (r.pendencias > 1 ? 's' : '') + '</span>'
           : '<span class="pilula ativo">Completo</span>';
 
-        return '<tr data-equipe="' + escapar(r.equipe) + '">'
+        // Tooltip nativo com a observação interna, só para equipes pendentes.
+        const dicaObservacao = r.status === 'pendente' && r.observacoes
+          ? ' title="' + escapar('Observação: ' + r.observacoes) + '"' : '';
+
+        return '<tr data-equipe="' + escapar(r.equipe) + '"' + dicaObservacao + '>'
           + celula('Equipe', '<span class="equipe-nome">' + escapar(r.equipe) + '</span>')
           + celula('Situação', '<span class="pilula ' + escapar(r.status) + '">'
             + escapar(situacao.icone + ' ' + situacao.nome) + '</span>')
@@ -12570,6 +12581,12 @@
           + '<div class="ultimos-docs" id="ultimosDocsGerados"></div>'
           + '<span class="apoio" id="avisoDocGeracao" role="status" aria-live="polite"></span>'
           + '</details>')
+        + (associados.somenteMinhaEquipe ? '' :
+          '<details class="grupo etapa-associado"' + ab + '><summary><h4>Observa&ccedil;&otilde;es</h4></summary>'
+          + '<p class="apoio">Anotações internas da diretoria. Não aparecem para a equipe.</p>'
+          + '<div class="campos"><div class="campo cheio"><label for="fObservacoes">Observações</label>'
+          + '<textarea id="fObservacoes" maxlength="1000" rows="4" style="width:100%;box-sizing:border-box;font:inherit;padding:10px;border:1px solid var(--borda);border-radius:8px;resize:vertical;"' + trava + '>'
+          + escapar(registro ? registro.observacoes : '') + '</textarea></div></div></details>')
         + '<div class="acoes-formulario">'
         + gravar
         + voltar
@@ -13241,6 +13258,7 @@
         exercicioFiliacao: document.getElementById('fExercicioFiliacao').value,
         vinculoAnterior: document.getElementById('fVinculoAnterior').value,
         associacaoAnterior: document.getElementById('fAssociacaoAnterior').value,
+        observacoes: document.getElementById('fObservacoes') ? document.getElementById('fObservacoes').value : undefined,
         elegibilidadeConferida: document.getElementById('fElegibilidadeConferida').value,
         diretoriaComissao: Array.from(document.querySelectorAll('#pessoasFiliacao .pessoa-filiacao')).map(function (linha) {
           const pessoa = {};
@@ -13808,6 +13826,344 @@
         .listarFinanceiro();
     }
 
+    /* ===== Recibos (emissão avulsa em PDF) ===== */
+    var recibosDados = { recibos: [], total: 0, proximoNumero: '', limite: 0 };
+    var reciboItens = [];
+    var reciboComprovante = null;
+    var RECIBO_MAX_BYTES = 8 * 1024 * 1024;
+
+    function carregarRecibos() {
+      google.script.run
+        .withSuccessHandler(function (dados) {
+          if (moduloAtual !== 'recibos') return;
+          recibosDados = dados;
+          montarTelaRecibos();
+        })
+        .withFailureHandler(function (erro) {
+          if (moduloAtual !== 'recibos') return;
+          var el = document.getElementById('areaRecibos');
+          if (el) {
+            el.innerHTML = blocoErro_(erro, { acaoId: 'tentarRecibos' });
+            var b = document.getElementById('tentarRecibos');
+            if (b) b.addEventListener('click', function () { abrirModulo('recibos'); });
+          }
+        })
+        .listarRecibos();
+    }
+
+    function hojeIsoRecibo_() {
+      var d = new Date();
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+
+    function isoParaBrRecibo_(texto) {
+      var m = String(texto || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      return m ? m[3] + '/' + m[2] + '/' + m[1] : String(texto || '');
+    }
+
+    function brParaIsoRecibo_(texto) {
+      var m = String(texto || '').match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+      return m ? m[3] + '-' + m[2] + '-' + m[1] : '';
+    }
+
+    function montarTelaRecibos() {
+      var area = document.getElementById('areaRecibos');
+      if (!area) return;
+
+      area.innerHTML = ''
+        + '<div class="aviso" role="note">Emita um recibo em PDF no padrão da associação para quem pagou algo (equipe ou pessoa). '
+        + 'Discrimine os itens, informe a forma de pagamento e, se quiser, anexe o comprovante: imagens JPG/PNG entram no final do PDF; '
+        + 'PDF e WEBP ficam arquivados no Drive. Próximo número previsto: <strong>' + escapar(recibosDados.proximoNumero) + '</strong>.</div>'
+        + '<form id="formRecibo" class="fin-grupo-campos" style="margin-top:12px;" novalidate>'
+        + '<div class="fin-linha-2">'
+        + '<div class="fin-campo"><label for="recPagador">Pago por (pessoa ou equipe) *</label><input type="text" id="recPagador" maxlength="150" autocomplete="off"></div>'
+        + '<div class="fin-campo"><label for="recDocumento">CPF / CNPJ do pagador</label><input type="text" id="recDocumento" maxlength="18" inputmode="numeric" placeholder="Opcional"></div>'
+        + '</div>'
+        + '<div class="fin-linha-2">'
+        + '<div class="fin-campo"><label for="recEquipe">Equipe</label><input type="text" id="recEquipe" maxlength="100" placeholder="Opcional"></div>'
+        + '<div class="fin-campo"><label for="recReferente">Referente a</label><input type="text" id="recReferente" maxlength="200" placeholder="Ex.: Inscrição da equipe na Copa 2026"></div>'
+        + '</div>'
+        + '<div class="fin-linha-2">'
+        + '<div class="fin-campo"><label for="recData">Data do pagamento *</label><input type="date" id="recData" value="' + hojeIsoRecibo_() + '"></div>'
+        + '<div class="fin-campo"><label for="recForma">Forma de pagamento</label><input type="text" id="recForma" maxlength="60" list="recFormasLista" placeholder="Ex.: PIX">'
+        + '<datalist id="recFormasLista"><option value="PIX"><option value="Dinheiro"><option value="Transferência bancária"><option value="Cartão"><option value="Boleto"></datalist></div>'
+        + '</div>'
+        + '<div class="fin-campo"><label for="recIdent">Identificador / referência do comprovante</label><input type="text" id="recIdent" maxlength="200" placeholder="Ex.: ID da transação PIX (opcional)"></div>'
+        + '<h3 style="margin:14px 0 6px;">Itens discriminados *</h3>'
+        + '<div id="recItens"></div>'
+        + '<div class="barra-acoes" style="margin-top:8px;"><button type="button" class="botao-apoio" id="recAddItem">+ Adicionar item</button>'
+        + '<span class="espaco"></span><strong>Total: <span id="recTotal">R$ 0,00</span></strong></div>'
+        + '<div class="fin-campo" style="margin-top:12px;"><label for="recObs">Observações</label><input type="text" id="recObs" maxlength="500" placeholder="Opcional"></div>'
+        + '<div class="fin-campo"><label>Comprovante (opcional)</label>'
+        + '<label class="fin-upload-area" for="recComprovante" id="recCompArea" style="position:relative;">'
+        + '<input type="file" id="recComprovante" accept="application/pdf,image/jpeg,image/png,image/webp">'
+        + '<span class="fin-upload-icone">📎</span>'
+        + '<span class="fin-upload-titulo" id="recCompTitulo">Clique aqui ou arraste o comprovante</span>'
+        + '<span class="fin-upload-ajuda">Formatos aceitos: PDF ou imagem (JPG, PNG, WEBP) até 8 MB. PDF, JPG e PNG são anexados ao final do recibo.</span>'
+        + '<span class="fin-upload-nome" id="recCompStatus" role="status" aria-live="polite"></span>'
+        + '</label></div>'
+        + '<div class="acoes-formulario">'
+        + '<button type="button" class="botao-principal" id="recGerar">' + iconeSistema_('file') + ' Gerar recibo em PDF</button>'
+        + '<button type="button" class="botao-apoio" id="recLimpar">Limpar</button>'
+        + '<span class="espaco"></span><span class="apoio" id="recAviso" role="status" aria-live="polite"></span>'
+        + '</div></form>'
+        + '<h3 style="margin:22px 0 8px;">Recibos emitidos</h3>'
+        + '<div id="recHistorico"></div>';
+
+      reciboItens = [{ descricao: '', valor: 0 }];
+      reciboComprovante = null;
+      desenharItensRecibo_();
+      desenharHistoricoRecibos_();
+
+      document.getElementById('recAddItem').addEventListener('click', function () {
+        reciboItens.push({ descricao: '', valor: 0 });
+        desenharItensRecibo_();
+        var campos = document.querySelectorAll('#recItens .rec-desc');
+        if (campos.length) campos[campos.length - 1].focus();
+      });
+      document.getElementById('recLimpar').addEventListener('click', function () { montarTelaRecibos(); });
+      document.getElementById('recGerar').addEventListener('click', gerarReciboDaTela_);
+      document.getElementById('recComprovante').addEventListener('change', function () { lerComprovanteRecibo_(); });
+      var areaComp = document.getElementById('recCompArea');
+      areaComp.addEventListener('dragover', function (ev) { ev.preventDefault(); areaComp.style.borderColor = 'var(--azul)'; });
+      areaComp.addEventListener('dragleave', function () { areaComp.style.borderColor = ''; });
+      areaComp.addEventListener('drop', function (ev) {
+        ev.preventDefault();
+        areaComp.style.borderColor = '';
+        var f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (f) lerComprovanteRecibo_(f);
+      });
+    }
+
+    function lerComprovanteRecibo_(arquivoSolto) {
+      var input = document.getElementById('recComprovante');
+      var status = document.getElementById('recCompStatus');
+      var titulo = document.getElementById('recCompTitulo');
+      function mostrar(texto, erro) {
+        if (!status) return;
+        status.textContent = texto;
+        status.style.display = texto ? 'inline-block' : 'none';
+        status.style.background = erro ? '#fdf2f2' : '';
+        status.style.color = erro ? '#b3261e' : '';
+      }
+      reciboComprovante = null;
+      if (titulo) titulo.textContent = 'Clique aqui ou arraste o comprovante';
+      mostrar('');
+      var arquivo = arquivoSolto && arquivoSolto.name ? arquivoSolto : (input && input.files && input.files[0]);
+      if (!arquivo) return;
+      var tipos = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'];
+      if (tipos.indexOf(arquivo.type) === -1) {
+        if (input) input.value = '';
+        mostrar('Formato não aceito. Use PDF, JPG, PNG ou WEBP.', true);
+        return;
+      }
+      if (arquivo.size > RECIBO_MAX_BYTES) {
+        if (input) input.value = '';
+        mostrar('O arquivo excede 8 MB.', true);
+        return;
+      }
+      var leitor = new FileReader();
+      leitor.onload = function () {
+        var partes = String(leitor.result || '').split(',');
+        reciboComprovante = { nome: arquivo.name, tipo: arquivo.type, base64: partes[1] || '' };
+        if (titulo) titulo.textContent = 'Clique para trocar o comprovante';
+        mostrar('📄 ' + arquivo.name + ' (' + (arquivo.size / (1024 * 1024)).toFixed(2) + ' MB)');
+      };
+      leitor.onerror = function () {
+        if (input) input.value = '';
+        mostrar('Não foi possível ler o arquivo. Selecione novamente.', true);
+      };
+      leitor.readAsDataURL(arquivo);
+    }
+    function desenharItensRecibo_() {
+      var area = document.getElementById('recItens');
+      if (!area) return;
+      area.innerHTML = reciboItens.map(function (item, i) {
+        return '<div class="fin-linha-2" style="align-items:end;margin-bottom:6px;">'
+          + '<div class="fin-campo"><label>Descrição ' + (i + 1) + '</label>'
+          + '<input type="text" class="rec-desc" data-i="' + i + '" maxlength="160" value="' + escapar(item.descricao) + '" placeholder="Ex.: Taxa de inscrição"></div>'
+          + '<div class="fin-campo"><label>Valor</label><div style="display:flex;gap:6px;">'
+          + '<input type="text" class="fin-input-valor rec-valor" data-i="' + i + '" inputmode="numeric" placeholder="R$ 0,00" value="' + (item.valor ? escapar(formatarMoedaJs(item.valor)) : '') + '">'
+          + (reciboItens.length > 1 ? '<button type="button" class="botao-apoio perigo rec-remover" data-i="' + i + '" title="Remover item">&times;</button>' : '')
+          + '</div></div></div>';
+      }).join('');
+
+      area.querySelectorAll('.rec-desc').forEach(function (campo) {
+        campo.addEventListener('input', function () { reciboItens[Number(campo.dataset.i)].descricao = campo.value; });
+      });
+      area.querySelectorAll('.rec-valor').forEach(function (campo) {
+        campo.addEventListener('input', function () {
+          var num = moedaParaNumeroFin_(campo.value);
+          campo.value = num ? formatarMoedaJs(num) : '';
+          reciboItens[Number(campo.dataset.i)].valor = num;
+          recalcularTotalRecibo_();
+        });
+      });
+      area.querySelectorAll('.rec-remover').forEach(function (botao) {
+        botao.addEventListener('click', function () {
+          reciboItens.splice(Number(botao.dataset.i), 1);
+          desenharItensRecibo_();
+        });
+      });
+      recalcularTotalRecibo_();
+    }
+
+    function recalcularTotalRecibo_() {
+      var total = reciboItens.reduce(function (s, it) { return s + (Number(it.valor) || 0); }, 0);
+      var el = document.getElementById('recTotal');
+      if (el) el.textContent = formatarMoedaJs(total);
+    }
+
+    function desenharHistoricoRecibos_() {
+      var area = document.getElementById('recHistorico');
+      if (!area) return;
+      var lista = recibosDados.recibos || [];
+      if (!lista.length) {
+        area.innerHTML = '<p class="apoio">Nenhum recibo emitido ainda.</p>';
+        return;
+      }
+      area.innerHTML = '<div class="tabela-rolagem"><table class="tabela"><thead><tr>'
+        + '<th>Número</th><th>Pagamento</th><th>Pago por</th><th>Valor</th><th>Emitido</th><th>Arquivos</th><th>Ações</th></tr></thead><tbody>'
+        + lista.map(function (r, i) {
+          return '<tr><td>' + escapar(r.numero) + '</td><td>' + escapar(r.dataPagamento) + '</td>'
+            + '<td>' + escapar(r.pagador) + (r.referente ? '<div class="apoio">' + escapar(r.referente) + '</div>' : '') + '</td>'
+            + '<td>' + escapar(formatarMoedaJs(r.total)) + '</td>'
+            + '<td>' + escapar(r.emitidoEm) + '<div class="apoio">' + escapar(r.emitidoPor) + '</div></td>'
+            + '<td>' + (r.pdfUrl ? '<a href="' + escapar(r.pdfUrl) + '" target="_blank" rel="noopener">PDF</a>' : '')
+            + (r.comprovanteUrl ? ' · <a href="' + escapar(r.comprovanteUrl) + '" target="_blank" rel="noopener">Comprovante</a>' : '') + '</td>'
+            + '<td><button type="button" class="botao-apoio rec-reutilizar" data-i="' + i + '" title="Preencher o formulário com os dados deste recibo">Reutilizar dados</button></td></tr>';
+        }).join('') + '</tbody></table></div>'
+        + (recibosDados.total > lista.length ? '<p class="apoio">Exibindo os ' + lista.length + ' mais recentes de ' + recibosDados.total + '.</p>' : '');
+
+      area.querySelectorAll('.rec-reutilizar').forEach(function (botao) {
+        botao.addEventListener('click', function () { reutilizarDadosRecibo_(lista[Number(botao.dataset.i)]); });
+      });
+    }
+
+    function reutilizarDadosRecibo_(r) {
+      if (!r) return;
+      function p(id, v) { var el = document.getElementById(id); if (el) el.value = v || ''; }
+      p('recPagador', r.pagador); p('recDocumento', r.documento); p('recEquipe', r.equipe);
+      p('recReferente', r.referente); p('recForma', r.formaPagamento); p('recIdent', r.identificador); p('recObs', r.observacoes);
+      p('recData', hojeIsoRecibo_());
+      reciboItens = (r.itens || []).map(function (it) { return { descricao: it.descricao, valor: Number(it.valor) || 0 }; });
+      if (!reciboItens.length) reciboItens = [{ descricao: '', valor: 0 }];
+      desenharItensRecibo_();
+      var form = document.getElementById('formRecibo');
+      if (form) form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      var aviso = document.getElementById('recAviso');
+      if (aviso) aviso.textContent = 'Dados carregados. Confira a data do pagamento antes de gerar um novo recibo.';
+    }
+
+    function gerarReciboDaTela_() {
+      var botao = document.getElementById('recGerar');
+      var aviso = document.getElementById('recAviso');
+      function v(id) { var el = document.getElementById(id); return el ? el.value.trim() : ''; }
+      var payload = {
+        pagador: v('recPagador'),
+        documento: v('recDocumento'),
+        equipe: v('recEquipe'),
+        referente: v('recReferente'),
+        dataPagamento: v('recData'),
+        formaPagamento: v('recForma'),
+        identificador: v('recIdent'),
+        observacoes: v('recObs'),
+        itens: reciboItens.map(function (it) { return { descricao: String(it.descricao || '').trim(), valor: Number(it.valor) || 0 }; }),
+        comprovante: reciboComprovante
+      };
+      if (!payload.pagador) { aviso.innerHTML = '<span class="alerta">Informe quem pagou.</span>'; return; }
+      if (!payload.dataPagamento) { aviso.innerHTML = '<span class="alerta">Informe a data do pagamento.</span>'; return; }
+      var itensValidos = payload.itens.filter(function (it) { return it.descricao || it.valor > 0; });
+      if (!itensValidos.length || itensValidos.some(function (it) { return !it.descricao || !(it.valor > 0); })) {
+        aviso.innerHTML = '<span class="alerta">Cada item precisa de descrição e valor maior que zero.</span>';
+        return;
+      }
+      payload.itens = itensValidos;
+      botao.disabled = true;
+      aviso.textContent = 'Gerando recibo...';
+      mostrarOverlayGlobal_('Gerando recibo...');
+      google.script.run
+        .withSuccessHandler(function (dados) {
+          if (!dados || dados.mimeType !== 'application/pdf' || !dados.base64) {
+            removerOverlayGlobal_();
+            botao.disabled = false;
+            aviso.innerHTML = '<span class="alerta">O PDF não foi retornado. Tente novamente.</span>';
+            return;
+          }
+          var comp = payload.comprovante;
+          function finalizar(base64, avisoFinal) {
+            removerOverlayGlobal_();
+            baixarPdfBase64Recibo_(base64, dados.nome || 'recibo.pdf');
+            if (moduloAtual !== 'recibos') return;
+            if (avisoFinal) {
+              confirmarDialogo_({ titulo: 'Recibo ' + dados.numero + ' gerado', mensagem: avisoFinal, confirmar: 'Entendi', cancelar: 'Fechar', perigo: false });
+            }
+            carregarRecibos();
+          }
+          if (!(dados.comprovantePdf && comp && comp.tipo === 'application/pdf')) {
+            finalizar(dados.base64, dados.aviso);
+            return;
+          }
+          // Comprovante em PDF: une ao final do recibo no navegador e atualiza a cópia do Drive.
+          mostrarOverlayGlobal_('Anexando o comprovante ao recibo...');
+          uniPdfsRecibo_(dados.base64, comp.base64).then(function (unido) {
+            google.script.run
+              .withSuccessHandler(function () { finalizar(unido, ''); })
+              .withFailureHandler(function () {
+                finalizar(unido, 'O PDF com o comprovante foi baixado, mas não foi possível atualizar a cópia arquivada no Drive. A cópia do Drive contém só o recibo; o comprovante está arquivado ao lado dele.');
+              })
+              .atualizarPdfRecibo(dados.numero, unido);
+          }, function (erro) {
+            finalizar(dados.base64, 'Não foi possível incorporar o comprovante em PDF ao recibo (' + (erro && erro.message ? erro.message : erro)
+              + '). Ele foi arquivado no Drive; envie-o junto, se necessário.');
+          });
+        })
+        .withFailureHandler(function (erro) {
+          removerOverlayGlobal_();
+          botao.disabled = false;
+          aviso.innerHTML = '<span class="alerta">' + escapar(erro && erro.message ? erro.message : erro) + '</span>';
+        })
+        .gerarRecibo(payload);
+    }
+
+    function baixarPdfBase64Recibo_(base64, nome) {
+      var binario = atob(base64);
+      var bytes = new Uint8Array(binario.length);
+      for (var i = 0; i < binario.length; i++) bytes[i] = binario.charCodeAt(i);
+      var url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      var link = document.createElement('a');
+      link.href = url; link.download = nome;
+      document.body.appendChild(link); link.click(); link.remove();
+      window.setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+    }
+
+    /** Carrega a biblioteca pdf-lib sob demanda (só quando há comprovante em PDF). */
+    function carregarPdfLibRecibo_() {
+      if (window.PDFLib) return Promise.resolve(window.PDFLib);
+      return new Promise(function (resolver, rejeitar) {
+        var s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';
+        s.onload = function () { if (window.PDFLib) resolver(window.PDFLib); else rejeitar(new Error('biblioteca de PDF indisponível')); };
+        s.onerror = function () { rejeitar(new Error('não foi possível carregar a biblioteca de PDF')); };
+        document.head.appendChild(s);
+      });
+    }
+
+    /** Une o comprovante (todas as páginas) ao final do recibo. Devolve o PDF final em base64. */
+    function uniPdfsRecibo_(base64Recibo, base64Comprovante) {
+      return carregarPdfLibRecibo_().then(function (lib) {
+        return Promise.all([
+          lib.PDFDocument.load(base64Recibo),
+          lib.PDFDocument.load(base64Comprovante, { ignoreEncryption: true })
+        ]).then(function (docs) {
+          var destino = docs[0], origem = docs[1];
+          return destino.copyPages(origem, origem.getPageIndices()).then(function (paginas) {
+            paginas.forEach(function (pagina) { destino.addPage(pagina); });
+            return destino.saveAsBase64();
+          });
+        });
+      });
+    }
     /* ===== Projeção de Gastos (simulação editável) ===== */
     var projecaoGastos = { itens: [], itensFixos: [], saldoAtual: 0, totalPendente: 0, saldoInicial: 0, usarSaldoCaixa: true, considerarPendentes: true, podeEditar: false, atualizadoEm: '', atualizadoPor: '' };
 

@@ -380,6 +380,15 @@ const MODULOS = [
     perfis: ['admin', 'diretoria']
   },
   {
+    id: 'recibos',
+    nome: 'Recibos',
+    icone: '🧾',
+    tipo: 'recibos',
+    grupo: 'financeiro',
+    descricao: 'Emita recibos em PDF no padrão da associação, com itens discriminados e comprovante anexado. Visível só para administração e diretoria.',
+    perfis: ['admin', 'diretoria']
+  },
+  {
     id: 'atas',
     nome: 'Atas e comunicados',
     icone: '🗒️',
@@ -14319,7 +14328,9 @@ const ASSOCIADOS_COLUNAS = [
   { id: 'comprovantePagamento', titulo: 'Comprovante da taxa anual' },
   // Número do recibo de filiação já gerado para esta equipe (1-para-1 por
   // filiado). Em branco = ainda não gerou; ao regerar, reutiliza o mesmo número.
-  { id: 'numeroRecibo', titulo: 'Número do recibo' }
+  { id: 'numeroRecibo', titulo: 'Número do recibo' },
+  // Observações internas da diretoria. Nunca vão para a cópia de consulta da equipe.
+  { id: 'observacoes', titulo: 'Observações' }
 ];
 
 /* ============================================================
@@ -15899,7 +15910,10 @@ function publicarConsultaAssociado_(registro) {
   const propriedades = PropertiesService.getScriptProperties();
   const chave = chaveConsultaAssociado_(registro.equipe);
   const anterior = propriedades.getProperty(chave);
-  const texto = JSON.stringify(registro);
+  // Observações são internas: a equipe consulta só a cópia publicada, sem elas.
+  const publico = Object.assign({}, registro);
+  delete publico.observacoes;
+  const texto = JSON.stringify(publico);
   const chaves = [chave];
   if (texto.length <= 2000) {
     propriedades.setProperty(chave, texto);
@@ -16319,6 +16333,12 @@ function validarCamposFiliacao_(dados) {
       campos[id] = limparCampo_(dados[id], id === 'enderecoEquipe' ? 300 : 150);
     }
   });
+  if (Object.prototype.hasOwnProperty.call(dados, 'observacoes')) {
+    // Texto livre: mantém as quebras de linha, remove controles e limita o tamanho.
+    campos.observacoes = String(dados.observacoes === null || dados.observacoes === undefined ? '' : dados.observacoes)
+      .replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').trim();
+    if (campos.observacoes.length > 1000) throw new Error('As observações devem ter no máximo 1.000 caracteres.');
+  }
   if (Object.prototype.hasOwnProperty.call(dados, 'cnpjEquipe')) {
     campos.cnpjEquipe = somenteDigitos_(dados.cnpjEquipe);
     if (campos.cnpjEquipe && !cnpjAssociadoValido_(campos.cnpjEquipe)) {
@@ -17221,6 +17241,413 @@ function editarPunicao(payload) {
       sucesso: true,
       mensagem: 'Punição atualizada. Se a nota for regerada pela automação, corrija também o texto da nota.'
     };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/******************************************************
+ * RECIBOS (emissão avulsa de recibo em PDF, só admin/diretoria)
+ *
+ * Serve para qualquer necessidade: equipe ou pessoa que pagou algo e pede um
+ * recibo. O usuário informa os dados, discrimina os itens e pode anexar o
+ * comprovante. O PDF segue o padrão visual da associação. O histórico fica num
+ * JSON na pasta raiz do projeto e os PDFs/comprovantes na subpasta "Recibos".
+ ******************************************************/
+
+const RECIBOS_CONFIG = {
+  arquivo: 'AEUV - Recibos.json',
+  chaveArquivo: 'RECIBOS_ARQUIVO_ID',
+  pasta: 'Recibos',
+  chavePasta: 'RECIBOS_PASTA_ID',
+  maxArquivoBytes: 8 * 1024 * 1024,
+  maxItens: 30,
+  tiposComprovante: ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'],
+  tiposComprovanteImagemPdf: ['image/jpeg', 'image/png'],
+  exibirHistorico: 200
+};
+
+function exigirRecibos_() {
+  const sessao = identificarUsuario_();
+  if (!sessao.autorizado || !moduloLiberado_('recibos', sessao.usuario.perfil)) {
+    throw new Error('Você não tem permissão para acessar os recibos.');
+  }
+  return sessao;
+}
+
+function arquivoRecibos_() {
+  const propriedades = PropertiesService.getScriptProperties();
+  const guardado = propriedades.getProperty(RECIBOS_CONFIG.chaveArquivo);
+  if (guardado) {
+    try {
+      const arquivo = DriveApp.getFileById(guardado);
+      if (!arquivo.isTrashed()) return arquivo;
+    } catch (e) {
+      // Arquivo removido ou sem acesso: procura de novo.
+    }
+  }
+  const raiz = pastaRaizProjeto_();
+  const existentes = raiz.getFilesByName(RECIBOS_CONFIG.arquivo);
+  const arquivo = existentes.hasNext()
+    ? existentes.next()
+    : raiz.createFile(Utilities.newBlob('{}', 'application/json', RECIBOS_CONFIG.arquivo));
+  propriedades.setProperty(RECIBOS_CONFIG.chaveArquivo, arquivo.getId());
+  return arquivo;
+}
+
+function pastaRecibos_() {
+  const propriedades = PropertiesService.getScriptProperties();
+  const guardado = propriedades.getProperty(RECIBOS_CONFIG.chavePasta);
+  if (guardado) {
+    try {
+      const pasta = DriveApp.getFolderById(guardado);
+      if (!pasta.isTrashed()) return pasta;
+    } catch (e) {
+      // Pasta removida ou sem acesso: recria.
+    }
+  }
+  const raiz = pastaRaizProjeto_();
+  const existentes = raiz.getFoldersByName(RECIBOS_CONFIG.pasta);
+  const pasta = existentes.hasNext() ? existentes.next() : raiz.createFolder(RECIBOS_CONFIG.pasta);
+  propriedades.setProperty(RECIBOS_CONFIG.chavePasta, pasta.getId());
+  return pasta;
+}
+
+/**
+ * Lê o histórico: { sequencias: { '2026': 3 }, recibos: [ ... mais antigo primeiro ] }.
+ * Arquivo ausente ou inválido vale como histórico vazio.
+ */
+function lerRecibosDoc_() {
+  let doc = {};
+  try {
+    doc = JSON.parse(arquivoRecibos_().getBlob().getDataAsString('UTF-8') || '{}');
+  } catch (e) {
+    doc = {};
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) doc = {};
+  if (!doc.sequencias || typeof doc.sequencias !== 'object') doc.sequencias = {};
+  if (!Array.isArray(doc.recibos)) doc.recibos = [];
+  return doc;
+}
+
+/** Monta o número do recibo, ex.: REC-2026-0007. */
+function numeroReciboAvulso_(ano, sequencia) {
+  return 'REC-' + ano + '-' + String(sequencia).padStart(4, '0');
+}
+
+/**
+ * Converte valor digitado ("1.234,56", "1234.56" ou número) em número com 2 casas.
+ * Devolve NaN quando não for um valor válido.
+ */
+function valorReciboParaNumero_(valor) {
+  if (typeof valor === 'number') return Math.round(valor * 100) / 100;
+  let texto = String(valor === null || valor === undefined ? '' : valor).replace(/[R$\s]/g, '');
+  if (!texto) return NaN;
+  if (texto.indexOf(',') !== -1) {
+    texto = texto.replace(/\./g, '').replace(',', '.');
+  }
+  const n = Number(texto);
+  return isFinite(n) ? Math.round(n * 100) / 100 : NaN;
+}
+
+/** Formata número como "1.234,56" (sem símbolo), sem depender do locale do Apps Script. */
+function numeroReciboParaTexto_(numero) {
+  const partes = (Math.round(Number(numero) * 100) / 100).toFixed(2).split('.');
+  return partes[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + partes[1];
+}
+
+/** Data "yyyy-MM-dd" ou "dd/MM/yyyy" para "dd/MM/yyyy"; '' se inválida. */
+function dataReciboParaBr_(valor) {
+  const texto = String(valor || '').trim();
+  let dia, mes, ano;
+  let m = texto.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) { ano = m[1]; mes = m[2]; dia = m[3]; }
+  else {
+    m = texto.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    if (!m) return '';
+    dia = m[1]; mes = m[2]; ano = m[3];
+  }
+  const data = new Date(Number(ano), Number(mes) - 1, Number(dia));
+  if (data.getFullYear() !== Number(ano) || data.getMonth() !== Number(mes) - 1 || data.getDate() !== Number(dia)) return '';
+  return dia + '/' + mes + '/' + ano;
+}
+
+/** CPF/CNPJ formatado; lança erro se tiver dígitos mas não for válido. */
+function documentoReciboFormatado_(valor) {
+  const d = somenteDigitos_(valor);
+  if (!d) return '';
+  if (d.length === 11 && cpfValido_(d)) {
+    return d.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4');
+  }
+  if (d.length === 14 && cnpjAssociadoValido_(d)) {
+    return d.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
+  }
+  throw new Error('O CPF/CNPJ informado não é válido. Corrija ou deixe em branco.');
+}
+
+/**
+ * Devolve o histórico de recibos e o próximo número previsto.
+ * @return {{recibos: Array<Object>, total: number, proximoNumero: string, limite: number}}
+ */
+function listarRecibos() {
+  exigirRecibos_();
+  const doc = lerRecibosDoc_();
+  const ano = Utilities.formatDate(new Date(), 'America/Sao_Paulo', 'yyyy');
+  const proxima = (Number(doc.sequencias[ano]) || 0) + 1;
+  return {
+    total: doc.recibos.length,
+    limite: RECIBOS_CONFIG.exibirHistorico,
+    proximoNumero: numeroReciboAvulso_(ano, proxima),
+    recibos: doc.recibos.slice().reverse().slice(0, RECIBOS_CONFIG.exibirHistorico)
+  };
+}
+
+/**
+ * Valida e normaliza os dados enviados pela tela. Lança erro com mensagem clara.
+ */
+function normalizarDadosRecibo_(payload) {
+  const dados = payload || {};
+  const limpar = function (valor, max) {
+    return String(valor === null || valor === undefined ? '' : valor).replace(/\s+/g, ' ').trim().slice(0, max);
+  };
+
+  const pagador = limpar(dados.pagador, 150);
+  if (!pagador) throw new Error('Informe quem pagou (pessoa ou equipe).');
+
+  const dataPagamento = dataReciboParaBr_(dados.dataPagamento);
+  if (!dataPagamento) throw new Error('Informe a data do pagamento.');
+
+  const bruto = Array.isArray(dados.itens) ? dados.itens : [];
+  if (bruto.length > RECIBOS_CONFIG.maxItens) {
+    throw new Error('O recibo aceita até ' + RECIBOS_CONFIG.maxItens + ' itens.');
+  }
+  const itens = [];
+  bruto.forEach(function (item, i) {
+    const descricao = limpar(item && item.descricao, 160);
+    const vazio = item === null || item === undefined || (!descricao && String(item.valor === undefined || item.valor === null ? '' : item.valor).trim() === '');
+    if (vazio) return;
+    if (!descricao) throw new Error('Informe a descrição do item ' + (i + 1) + '.');
+    const valor = valorReciboParaNumero_(item.valor);
+    if (!isFinite(valor) || valor <= 0) throw new Error('O valor do item "' + descricao + '" deve ser maior que zero.');
+    itens.push({ descricao: descricao, valor: valor });
+  });
+  if (!itens.length) throw new Error('Informe ao menos um item com descrição e valor.');
+
+  const total = Math.round(itens.reduce(function (s, it) { return s + it.valor; }, 0) * 100) / 100;
+
+  return {
+    pagador: pagador,
+    documento: documentoReciboFormatado_(dados.documento),
+    equipe: limpar(dados.equipe, 100),
+    referente: limpar(dados.referente, 200),
+    dataPagamento: dataPagamento,
+    formaPagamento: limpar(dados.formaPagamento, 60),
+    identificador: limpar(dados.identificador, 200),
+    observacoes: limpar(dados.observacoes, 500),
+    itens: itens,
+    total: total
+  };
+}
+
+/**
+ * Gera o recibo em PDF, guarda no Drive e registra no histórico.
+ * @param {Object} payload  Dados do recibo + comprovante opcional { nome, tipo, base64 }.
+ * @return {{nome: string, mimeType: string, base64: string, numero: string, url: string, comprovanteUrl: string, aviso: string}}
+ */
+function gerarRecibo(payload) {
+  const sessao = exigirRecibos_();
+  const dados = normalizarDadosRecibo_(payload);
+
+  // Valida o comprovante antes de consumir um número de recibo.
+  const comp = payload && payload.comprovante && payload.comprovante.base64 ? payload.comprovante : null;
+  let compBytes = null;
+  let compTipo = '';
+  if (comp) {
+    compTipo = String(comp.tipo || '').toLowerCase();
+    if (RECIBOS_CONFIG.tiposComprovante.indexOf(compTipo) === -1) {
+      throw new Error('O comprovante deve ser PDF, JPG, PNG ou WEBP.');
+    }
+    compBytes = Utilities.base64Decode(comp.base64);
+    if (compBytes.length > RECIBOS_CONFIG.maxArquivoBytes) {
+      throw new Error('O comprovante excede o tamanho máximo permitido de 8 MB.');
+    }
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const arquivoDoc = arquivoRecibos_();
+    const doc = lerRecibosDoc_();
+    const agora = new Date();
+    const ano = Utilities.formatDate(agora, 'America/Sao_Paulo', 'yyyy');
+    const sequencia = (Number(doc.sequencias[ano]) || 0) + 1;
+    const numero = numeroReciboAvulso_(ano, sequencia);
+    const e = escaparHtmlDoc_;
+    const pasta = pastaRecibos_();
+
+    // Guarda o comprovante no Drive (PDF ou imagem).
+    let comprovanteUrl = '';
+    let comprovanteNome = '';
+    let comprovanteImagem = '';
+    let comprovantePdf = false;
+    let aviso = '';
+    if (compBytes) {
+      const ext = compTipo === 'application/pdf' ? 'pdf' : compTipo.split('/')[1].replace('jpeg', 'jpg');
+      comprovanteNome = 'COMP ' + numero + ' - ' + dados.pagador.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 40) + '.' + ext;
+      const arquivoComp = pasta.createFile(Utilities.newBlob(compBytes, compTipo, comprovanteNome));
+      arquivoComp.setDescription('Comprovante do recibo ' + numero);
+      comprovanteUrl = arquivoComp.getUrl();
+      if (RECIBOS_CONFIG.tiposComprovanteImagemPdf.indexOf(compTipo) !== -1) {
+        comprovanteImagem = 'data:' + compTipo + ';base64,' + Utilities.base64Encode(compBytes);
+      } else if (compTipo === 'application/pdf') {
+        // PDF não pode ser unido aqui (Apps Script não manipula PDFs): a tela junta o
+        // comprovante ao final do recibo e devolve o PDF final por atualizarPdfRecibo.
+        comprovantePdf = true;
+      } else {
+        aviso = 'O comprovante em WEBP foi arquivado no Drive, mas não pôde ser incorporado ao recibo. Envie-o junto, se necessário.';
+      }
+    }
+
+    const extenso = valorPorExtenso_(numeroReciboParaTexto_(dados.total));
+    const linhasItens = dados.itens.map(function (it, i) {
+      return '<tr><td class="n">' + (i + 1) + '</td><td>' + e(it.descricao) + '</td>'
+        + '<td class="v">R$ ' + e(numeroReciboParaTexto_(it.valor)) + '</td></tr>';
+    }).join('');
+
+    const layout = layoutDocumentoFiliacao_({ cabecalho: 'Recibo · AEUV' });
+    const cssExtra = '<style>'
+      + 'table.itens { width: 100%; border-collapse: collapse; margin: 6px 0 10px; }'
+      + 'table.itens th, table.itens td { border: 1px solid #d1d5db; padding: 6px 8px; font-size: 10.5pt; text-align: left; }'
+      + 'table.itens th { background: #0B3D91; color: #fff; }'
+      + 'table.itens td.n { width: 28px; text-align: center; }'
+      + 'table.itens td.v, table.itens th.v { text-align: right; white-space: nowrap; }'
+      + 'table.itens tfoot td { font-weight: bold; background: #eaf1fb; }'
+      + '.anexo-pagina { page-break-before: always; text-align: center; }'
+      + '.anexo-pagina img { max-width: 100%; max-height: 215mm; margin-top: 8px; }'
+      + '</style>';
+
+    const html = '<!DOCTYPE html><html><head><meta charset="utf-8">' + layout.css + cssExtra + '</head><body>'
+      + layout.topo
+      + '<h1 class="doc">RECIBO</h1>'
+      + (dados.referente ? '<p class="subtitulo">' + e(dados.referente) + '</p>' : '')
+      + '<p class="numero">Recibo nº: ' + e(numero) + '</p>'
+      + '<div class="secao">IDENTIFICAÇÃO</div>'
+      + '<div class="linha"><b>Recebedora:</b> ' + e(ASSOCIACAO_NOME) + '</div>'
+      + '<div class="linha"><b>CNPJ da AEUV:</b> ' + e(AEUV_CNPJ) + '</div>'
+      + '<div class="linha"><b>Pagador:</b> ' + e(dados.pagador) + '</div>'
+      + (dados.documento ? '<div class="linha"><b>CPF / CNPJ do pagador:</b> ' + e(dados.documento) + '</div>' : '')
+      + (dados.equipe ? '<div class="linha"><b>Equipe:</b> ' + e(dados.equipe) + '</div>' : '')
+      + '<div class="destaque"><b>VALOR RECEBIDO: R$ ' + e(numeroReciboParaTexto_(dados.total)) + '</b><br>'
+      + 'Recebemos de <b>' + e(dados.pagador) + '</b> a importância de <b>R$ ' + e(numeroReciboParaTexto_(dados.total))
+      + (extenso ? ' (' + e(extenso) + ')' : '') + '</b>'
+      + (dados.referente ? ', referente a <b>' + e(dados.referente) + '</b>' : '')
+      + ', conforme discriminado abaixo.</div>'
+      + '<div class="secao">DISCRIMINAÇÃO</div>'
+      + '<table class="itens"><thead><tr><th class="n">#</th><th>Descrição</th><th class="v">Valor</th></tr></thead>'
+      + '<tbody>' + linhasItens + '</tbody>'
+      + '<tfoot><tr><td></td><td>Total</td><td class="v">R$ ' + e(numeroReciboParaTexto_(dados.total)) + '</td></tr></tfoot></table>'
+      + '<div class="secao">DADOS DO PAGAMENTO</div>'
+      + '<div class="linha"><b>Data do pagamento:</b> ' + e(dados.dataPagamento) + '</div>'
+      + '<div class="linha"><b>Forma de pagamento:</b> ' + e(dados.formaPagamento || 'N/A') + '</div>'
+      + '<div class="linha"><b>Identificador / referência do comprovante:</b> ' + identificadorComoLink_(dados.identificador) + '</div>'
+      + (comprovanteNome ? '<div class="linha"><b>Comprovante:</b> '
+        + (comprovanteImagem || comprovantePdf ? 'anexado ao final deste recibo.' : 'arquivado pela associação (' + e(comprovanteNome) + ').') + '</div>' : '')
+      + (dados.observacoes ? '<div class="linha"><b>Observações:</b> ' + e(dados.observacoes) + '</div>' : '')
+      + '<p>Damos quitação exclusivamente ao valor e à obrigação descritos neste recibo.</p>'
+      + blocoAssinaturaFiliacao_('Uberlândia/MG', dataPorExtenso_(agora))
+      + '<div class="rodape">' + e(ASSOCIACAO_NOME) + ' · Recibo ' + e(numero) + '</div>'
+      + (comprovanteImagem
+        ? '<div class="anexo-pagina"><div class="secao">COMPROVANTE ANEXO</div><img src="' + e(comprovanteImagem) + '" alt="Comprovante"></div>'
+        : '')
+      + '</body></html>';
+
+    const nomeArquivo = nomeArquivoDocumento_('Recibo ' + numero + ' - ' + dados.pagador);
+    const pdf = Utilities.newBlob(html, 'text/html', 'recibo.html').getAs('application/pdf').setName(nomeArquivo);
+    const arquivoPdf = pasta.createFile(pdf);
+    arquivoPdf.setDescription('Recibo ' + numero + ' emitido por ' + sessao.email);
+
+    doc.sequencias[ano] = sequencia;
+    doc.recibos.push({
+      numero: numero,
+      emitidoEm: formatarDataHora_(agora),
+      emitidoPor: sessao.email,
+      pagador: dados.pagador,
+      documento: dados.documento,
+      equipe: dados.equipe,
+      referente: dados.referente,
+      dataPagamento: dados.dataPagamento,
+      formaPagamento: dados.formaPagamento,
+      identificador: dados.identificador,
+      observacoes: dados.observacoes,
+      itens: dados.itens,
+      total: dados.total,
+      pdfUrl: arquivoPdf.getUrl(),
+      pdfId: arquivoPdf.getId(),
+      comprovanteUrl: comprovanteUrl,
+      comprovanteNome: comprovanteNome
+    });
+    arquivoDoc.setContent(JSON.stringify(doc));
+
+    return {
+      nome: nomeArquivo,
+      mimeType: 'application/pdf',
+      base64: Utilities.base64Encode(pdf.getBytes()),
+      numero: numero,
+      url: arquivoPdf.getUrl(),
+      comprovanteUrl: comprovanteUrl,
+      comprovantePdf: comprovantePdf,
+      aviso: aviso
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Substitui o PDF arquivado de um recibo pela versão final (recibo + comprovante em
+ * PDF unidos pela tela). O arquivo antigo vai para a lixeira do Drive.
+ * @param {string} numero  Número do recibo (ex.: REC-2026-0002).
+ * @param {string} base64  PDF final em base64.
+ * @return {{url: string}}
+ */
+function atualizarPdfRecibo(numero, base64) {
+  const sessao = exigirRecibos_();
+  const alvo = String(numero || '').trim();
+  if (!/^REC-\d{4}-\d{4}$/.test(alvo)) throw new Error('Número de recibo inválido.');
+  const bytes = Utilities.base64Decode(String(base64 || ''));
+  if (!bytes.length) throw new Error('PDF vazio.');
+  if (bytes.length > RECIBOS_CONFIG.maxArquivoBytes * 2) throw new Error('O PDF final excede o tamanho permitido.');
+  // Confere a assinatura de PDF para não gravar outro tipo de arquivo no lugar do recibo.
+  const cabecalho = String.fromCharCode(bytes[0] & 255, bytes[1] & 255, bytes[2] & 255, bytes[3] & 255);
+  if (cabecalho !== '%PDF') throw new Error('O arquivo enviado não é um PDF.');
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const arquivoDoc = arquivoRecibos_();
+    const doc = lerRecibosDoc_();
+    const registro = doc.recibos.filter(function (r) { return r.numero === alvo; })[0];
+    if (!registro) throw new Error('Recibo não encontrado: ' + alvo);
+
+    const achado = String(registro.pdfId || '') || ((String(registro.pdfUrl || '').match(/\/d\/([^/]+)/) || [])[1] || '');
+    let nome = 'Recibo ' + alvo + '.pdf';
+    let antigo = null;
+    if (achado) {
+      try {
+        antigo = DriveApp.getFileById(achado);
+        nome = antigo.getName();
+      } catch (e) {
+        antigo = null;
+      }
+    }
+    const novo = pastaRecibos_().createFile(Utilities.newBlob(bytes, 'application/pdf', nome));
+    novo.setDescription('Recibo ' + alvo + ' com comprovante anexado, emitido por ' + sessao.email);
+    if (antigo) antigo.setTrashed(true);
+
+    registro.pdfUrl = novo.getUrl();
+    registro.pdfId = novo.getId();
+    arquivoDoc.setContent(JSON.stringify(doc));
+    return { url: registro.pdfUrl };
   } finally {
     lock.releaseLock();
   }
