@@ -169,3 +169,147 @@ function aplicarImportacao_(db, pedido) {
     db[item.colecao].push(r); db.importacoes.push(item.chave);
   });
 }
+
+// ===== Extrato bancário (CSV) do Edifício Lisboa =====
+// O CSV é enviado pelo navegador e lido só em memória; nada do extrato é gravado além dos lançamentos escolhidos.
+const CP_EXTRATO = Object.freeze({
+  maxChars: 400000, maxLinhas: 1500,
+  // Regras em ordem; a primeira que casar define a categoria. Tudo o que não casar vira "A classificar".
+  saidas: [
+    ['DEPARTAMENTO MUNICIPAL DE AGUA|DMAE', 'Água e esgoto (DMAE)'],
+    ['CEMIG', 'Energia elétrica (Cemig)'],
+    ['ALLIANZ', 'Seguro predial (Allianz)'],
+    ['PAULO HENRIQUE PEREIRA', 'Prestador de serviço'],
+    ['ZAPI|DECOR COLORS|ELETROMAC|DISTRIBUIDORA PRADO|MARKETPLACE|LUIZ COSIMO|GILBERTO CANDIDO|GERALDO MAGELA|MARCOS ALBERTO|YAN ENDRIUS', 'Manutenção e obras'],
+    ['DIEGO PAIVA MACHADO', 'Reembolso de cartão de crédito (reformas)']
+  ]
+});
+function centavosExtrato_(v) {
+  const s = String(v || '').trim().replace(new RegExp('\\.', 'g'), '');
+  if (!new RegExp('^-?\\d+,\\d{2}$').test(s)) throw new Error('Valor inválido no extrato: ' + String(v));
+  return inteiro_(Math.round(Number(s.replace(',', '.')) * 100), -100000000000, 100000000000);
+}
+function dataExtrato_(v) {
+  const m = String(v || '').trim().match(new RegExp('^(\\d{2})/(\\d{2})/(\\d{4})$'));
+  if (!m) throw new Error('Data inválida no extrato: ' + String(v));
+  return data_(m[3] + '-' + m[2] + '-' + m[1]);
+}
+function palavras_(s) {
+  return chaveTextoSep_(s).split(' ').filter(p => p.length >= 4);
+}
+function chaveTextoSep_(s) {
+  return String(s || '').normalize('NFD').replace(new RegExp('[\\u0300-\\u036f]', 'g'), '').toUpperCase().replace(new RegExp('[^A-Z0-9]+', 'g'), ' ').trim();
+}
+// Texto padrão de finalidade para categorias cuja natureza não aparece no extrato.
+const CP_FINALIDADES = Object.freeze({
+  'Reembolso de cartão de crédito (reformas)': 'Reembolso ao síndico por pagamentos de reformas do condomínio realizados no cartão de crédito.'
+});
+function classificarExtrato_(tipo, descricao) {
+  if (tipo === 'entrada') return 'Receitas de moradores';
+  const d = chaveTextoSep_(descricao);
+  const regra = CP_EXTRATO.saidas.find(r => new RegExp(r[0]).test(d));
+  return regra ? regra[1] : 'A classificar';
+}
+function lerExtrato_(csv) {
+  const texto = String(csv || '').replace(new RegExp('^\\ufeff'), '');
+  if (!texto.trim() || texto.length > CP_EXTRATO.maxChars) throw new Error('Arquivo vazio ou acima do limite.');
+  const linhas = texto.split(new RegExp('\\r?\\n'));
+  if (linhas.length > CP_EXTRATO.maxLinhas) throw new Error('Extrato acima de ' + CP_EXTRATO.maxLinhas + ' linhas.');
+  const cab = linhas.findIndex(l => new RegExp('^Data\\s+Lan.amento\\s*;', 'i').test(l.trim()));
+  if (cab < 0) throw new Error('Cabeçalho "Data Lançamento;Histórico;Descrição;Valor;Saldo" não encontrado.');
+  const conta = (linhas.slice(0, cab).map(l => l.match(new RegExp('^Conta\\s*;\\s*(\\d+)', 'i'))).find(Boolean) || [])[1] || '';
+  const linhasDados = [];
+  const avisos = [];
+  linhas.slice(cab + 1).forEach((l, i) => {
+    if (!l.trim()) return;
+    const c = l.split(';');
+    if (c.length < 5) { avisos.push('Linha ' + (cab + i + 2) + ' ignorada: formato inesperado.'); return; }
+    linhasDados.push({data: dataExtrato_(c[0]), historico: c[1].trim(), descricao: c[2].trim(), valor: centavosExtrato_(c[3]), saldo: centavosExtrato_(c[4])});
+  });
+  if (!linhasDados.length) throw new Error('Nenhum lançamento no extrato.');
+  // O extrato vem do mais novo para o mais antigo: cada saldo deve ser o saldo seguinte (mais antigo) mais o valor.
+  for (let i = 0; i < linhasDados.length - 1; i++) {
+    if (linhasDados[i].saldo !== linhasDados[i + 1].saldo + linhasDados[i].valor ||
+        linhasDados[i].data < linhasDados[i + 1].data) {
+      throw new Error('Extrato inconsistente próximo de ' + linhasDados[i].data + ' (' + linhasDados[i].descricao + '). Confira se o arquivo está íntegro e do mais novo para o mais antigo.');
+    }
+  }
+  const ultima = linhasDados[linhasDados.length - 1];
+  return {conta, linhas: linhasDados, avisos, saldoAnterior: ultima.saldo - ultima.valor, saldoFinal: linhasDados[0].saldo,
+    inicio: ultima.data, fim: linhasDados[0].data};
+}
+function montarExtrato_(csv, db) {
+  const ex = lerExtrato_(csv);
+  const existentes = db.lancamentos.filter(l => l.escopo === 'condominio' && l.origem !== 'extrato');
+  const usados = new Set();
+  const contagem = {};
+  const registros = [];
+  // Do mais antigo ao mais novo, para a chave de repetição ser estável quando o extrato crescer.
+  ex.linhas.slice().reverse().forEach(l => {
+    const tipo = l.valor >= 0 ? 'entrada' : 'saida', valor = Math.abs(l.valor), mes = l.data.slice(0, 7);
+    const base = [l.data, l.valor, chaveTexto_(l.descricao).slice(0, 30)].join(':');
+    contagem[base] = (contagem[base] || 0) + 1;
+    const chave = 'extrato:' + ex.conta + ':' + base + ':' + contagem[base];
+    // Vale a existência do lançamento, não o histórico: se o usuário excluir um item importado, ele pode voltar.
+    const jaImportado = db.lancamentos.some(x => x.chave === chave);
+    const pal = new Set(palavras_(l.descricao));
+    const pontos = x => palavras_(x.nome + ' ' + x.unidade).filter(p => pal.has(p)).length;
+    let acao = 'criar', alvo = null;
+    if (!jaImportado) {
+      const pagos = existentes.filter(x => !usados.has(x.id) && x.tipo === tipo && x.valor === valor && x.pagamento === l.data);
+      const pendentes = existentes.filter(x => !usados.has(x.id) && x.tipo === tipo && x.valor === valor && !x.pagamento && x.competencia === mes);
+      const melhor = lista => lista.slice().sort((a, b) => pontos(b) - pontos(a))[0];
+      if (pagos.length) { alvo = melhor(pagos); acao = 'jaRegistrado'; }
+      else if (pendentes.length) {
+        // Entradas só conciliam se o nome do morador aparecer no lançamento; saídas aceitam um único candidato de mesmo valor.
+        const m = melhor(pendentes);
+        if (pontos(m) > 0 || (tipo === 'saida' && pendentes.length === 1)) { alvo = m; acao = 'conciliar'; }
+      }
+      if (alvo) usados.add(alvo.id);
+    }
+    const nomeBase = (l.descricao || l.historico).replace(new RegExp('\\s+', 'g'), ' ').replace(new RegExp('^[\\d./-]+\\s+'), '').trim();
+    const registro = {nome: nomeBase.slice(0, 200), escopo: 'condominio', tipo, competencia: mes,
+      vencimento: '', pagamento: l.data, valor, meta: 0, categoria: classificarExtrato_(tipo, l.descricao),
+      conta: 'Conta corrente ' + ex.conta, unidade: tipo === 'entrada' ? nomeBase.slice(0, 100) : '',
+      obs: (CP_FINALIDADES[classificarExtrato_(tipo, l.descricao)] || ('Extrato bancário: ' + l.historico.replace(new RegExp('\\s+', 'g'), ' '))).slice(0, 2000), comprovante: ''};
+    registros.push({chave, acao: jaImportado ? 'jaImportado' : acao, data: l.data, historico: l.historico, descricao: l.descricao,
+      tipo, valor, categoria: registro.categoria, registro, alvoId: alvo ? alvo.id : '', alvoNome: alvo ? alvo.nome : ''});
+  });
+  registros.reverse();
+  const semCorrespondencia = existentes.filter(x => !usados.has(x.id) && x.pagamento && x.pagamento >= ex.inicio && x.pagamento <= ex.fim)
+    .map(x => ({id: x.id, nome: x.nome, tipo: x.tipo, valor: x.valor, pagamento: x.pagamento}));
+  const pendentesPeriodo = existentes.filter(x => !usados.has(x.id) && !x.pagamento && x.competencia >= ex.inicio.slice(0, 7) && x.competencia <= ex.fim.slice(0, 7))
+    .map(x => ({id: x.id, nome: x.nome, tipo: x.tipo, valor: x.valor, competencia: x.competencia}));
+  return {conta: ex.conta, inicio: ex.inicio, fim: ex.fim, saldoAnterior: ex.saldoAnterior, saldoFinal: ex.saldoFinal,
+    saldoSistema: saldoAtualCondominio_(db, ex.fim), saldoConfigurado: db.config.saldos.condominio, registros, semCorrespondencia, pendentesPeriodo,
+    avisos: ex.avisos.concat(['Categorias são sugestões por nome do favorecido: revise “A classificar”, “Prestador de serviço” e “Reembolso / repasse”.'])};
+}
+function preverExtrato(csv) {
+  autorizar_(); pasta_();
+  const db = ler_();
+  return {dados: montarExtrato_(csv, db), revisao: db.revisao};
+}
+function aplicarExtrato_(db, pedido) {
+  if (pedido.confirmado !== true) throw new Error('Confirme a conferência da prévia.');
+  const r = montarExtrato_(pedido.csv, db);
+  const chaves = pedido.chaves;
+  if (!Array.isArray(chaves) || !chaves.length || new Set(chaves).size !== chaves.length ||
+      chaves.some(k => !r.registros.some(x => x.chave === k && ['criar', 'conciliar'].includes(x.acao)))) {
+    throw new Error('Seleção inválida: escolha apenas itens novos ou conciliáveis.');
+  }
+  r.registros.filter(x => chaves.includes(x.chave)).forEach(x => {
+    if (x.acao === 'conciliar') {
+      const l = db.lancamentos.find(y => y.id === x.alvoId);
+      if (!l || l.pagamento) throw new Error('Lançamento a conciliar mudou. Gere nova prévia.');
+      l.pagamento = x.data;
+    } else {
+      const n = normalizar_('lancamentos', x.registro, db);
+      n.origem = 'extrato'; n.chave = x.chave;
+      db.lancamentos.push(n);
+    }
+    db.importacoes.push(x.chave);
+  });
+  if (pedido.ajustarSaldo === true) db.config.saldos.condominio = {data: r.inicio, valor: inteiro_(r.saldoAnterior, -100000000000, 100000000000)};
+  return r;
+}
+

@@ -3,11 +3,112 @@
   const $ = id => document.getElementById(id);
   const nomes = {diego: 'Diego Machado', iris: 'Iris Marta', condominio: 'Edifício Lisboa'};
   const titulos = {inicio: 'Visão geral', pessoal: 'Financeiro pessoal', servicos: 'Serviços digitais',
-    condominio: 'Edifício Lisboa · Financeiro e saldo', contatos: 'Edifício Lisboa · Contatos', simulacoes: 'Edifício Lisboa · Simulações de gastos',
+    condominio: 'Edifício Lisboa · Financeiro e saldo', prestacao: 'Edifício Lisboa · Prestação de contas', recibos: 'Edifício Lisboa · Recibos', contatos: 'Edifício Lisboa · Contatos', simulacoes: 'Edifício Lisboa · Simulações de gastos',
     checklist: 'Edifício Lisboa · Checklist', iptv: 'IPTV · Clientes e vencimentos', importacao: 'Administração · Importar planilhas', config: 'Administração · Configurações / Drive'};
   const meses = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+  const CONDOMINIO = {nome: 'Condomínio do Edifício Lisboa', cnpj: '31.614.239/0001-85',
+    endereco: 'Rua Jorge Martins Pinto, 1233 - Santa Mônica - CEP 38408-230', cidade: 'Uberlândia - MG', sindico: 'Diego Paiva Machado'};
+  // Nome único por geração: relatório + data/hora de Brasília (ex.: ..._2026-12-18_115730.pdf).
+  function nomeArquivoPDF(base) {
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'America/Sao_Paulo',year:'numeric',month:'2-digit',day:'2-digit',
+      hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(new Date()).map(x=>[x.type,x.value]));
+    const slug = String(base).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,90);
+    return slug+'_'+p.year+'-'+p.month+'-'+p.day+'_'+p.hour+p.minute+p.second+'.pdf';
+  }
+  const localDataHoje = () => CONDOMINIO.cidade+', '+dataExtensa(hoje());
+  // Assinatura do síndico vem do Drive privado; cache só em memória nesta aba.
+  let assinaturaCache;
+  function dimensoesImagem(data) {
+    return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve({data,w:img.naturalWidth,h:img.naturalHeight});
+      img.onerror=()=>reject(new Error('Imagem da assinatura inválida.'));img.src=data;});
+  }
+  async function carregarAssinatura(forcar = false) {
+    if (assinaturaCache !== undefined && !forcar) return assinaturaCache;
+    const data = await rpc('obterAssinatura');
+    assinaturaCache = data ? await dimensoesImagem(data) : null;
+    return assinaturaCache;
+  }
+  // Sem assinatura o PDF ainda é gerado, mas o aviso explica o motivo (não cadastrada ou backend desatualizado).
+  let avisoAssinatura = '';
+  async function dadosSindico() {
+    let imagem = null;
+    avisoAssinatura = '';
+    try {
+      imagem = await carregarAssinatura();
+      if (!imagem) avisoAssinatura = ' Assinatura do síndico não cadastrada: envie a foto em Administração → Configurações / Drive.';
+    } catch (err) {
+      imagem = null;
+      avisoAssinatura = ' Assinatura não carregada ('+(err.message||err)+'). Confira se o WebApp.gs publicado é o atual.';
+    }
+    return {nome: CONDOMINIO.sindico, imagem};
+  }
+  // Digitaliza a foto: remove o fundo do papel (estimado por blocos, tolera sombra), recorta e pinta como tinta de caneta azul.
+  async function processarAssinatura(arquivo) {
+    if (!/^image\/(png|jpeg|webp)$/.test(arquivo.type)) throw new Error('Envie uma foto em JPG, PNG ou WEBP.');
+    if (arquivo.size > 15*1024*1024) throw new Error('Foto acima de 15 MB.');
+    const url = URL.createObjectURL(arquivo);
+    try {
+      const img = await new Promise((ok,erro)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=()=>erro(new Error('Não foi possível ler a foto.'));i.src=url;});
+      const escala = Math.min(1, 1600/Math.max(img.naturalWidth,img.naturalHeight));
+      const W = Math.max(1,Math.round(img.naturalWidth*escala)), H = Math.max(1,Math.round(img.naturalHeight*escala));
+      const cv = document.createElement('canvas'); cv.width=W; cv.height=H;
+      const ctx = cv.getContext('2d',{willReadFrequently:true}); ctx.drawImage(img,0,0,W,H);
+      const px = ctx.getImageData(0,0,W,H), d = px.data, lum = new Float32Array(W*H);
+      for (let i=0;i<W*H;i++) lum[i] = .299*d[i*4]+.587*d[i*4+1]+.114*d[i*4+2];
+      const B = Math.max(16,Math.round(Math.max(W,H)/24)), bw = Math.ceil(W/B), bh = Math.ceil(H/B), fundo = new Float32Array(bw*bh);
+      for (let by=0;by<bh;by++) for (let bx=0;bx<bw;bx++) {
+        const vals=[]; for (let y=by*B;y<Math.min(H,(by+1)*B);y+=2) for (let x=bx*B;x<Math.min(W,(bx+1)*B);x+=2) vals.push(lum[y*W+x]);
+        vals.sort((a,b)=>a-b); fundo[by*bw+bx] = vals[Math.floor(vals.length*.9)] || 255;
+      }
+      const fundoEm = (x,y) => { let m=0; const bx=Math.floor(x/B), by=Math.floor(y/B);
+        for (let j=-1;j<=1;j++) for (let i=-1;i<=1;i++) { const xx=bx+i, yy=by+j; if (xx>=0&&yy>=0&&xx<bw&&yy<bh) m=Math.max(m,fundo[yy*bw+xx]); } return m; };
+      let x0=W,y0=H,x1=-1,y1=-1;
+      for (let y=0;y<H;y++) for (let x=0;x<W;x++) {
+        const i=y*W+x, f=fundoEm(x,y), tinta=(f-lum[i]-18)/Math.max(40,f*.45);
+        const a = tinta<=0 ? 0 : Math.min(1,Math.pow(tinta,.75));
+        // Cor de caneta esferográfica azul, levemente mais escura onde o traço é forte.
+        d[i*4]=Math.round(32-14*a); d[i*4+1]=Math.round(44-16*a); d[i*4+2]=Math.round(150-30*a); d[i*4+3]=Math.round(a*255);
+        if (a>.25) { if (x<x0)x0=x; if (x>x1)x1=x; if (y<y0)y0=y; if (y>y1)y1=y; }
+      }
+      if (x1<0 || (x1-x0)<20 || (y1-y0)<10) throw new Error('Não encontrei a assinatura na foto. Use papel claro, boa luz e enquadre só a assinatura.');
+      ctx.putImageData(px,0,0);
+      const m=12; x0=Math.max(0,x0-m); y0=Math.max(0,y0-m); x1=Math.min(W-1,x1+m); y1=Math.min(H-1,y1+m);
+      const largura=x1-x0+1, altura=y1-y0+1, k=Math.min(1,900/largura);
+      const out=document.createElement('canvas'); out.width=Math.round(largura*k); out.height=Math.round(altura*k);
+      const octx=out.getContext('2d'); octx.imageSmoothingQuality='high'; octx.drawImage(cv,x0,y0,largura,altura,0,0,out.width,out.height);
+      return out.toDataURL('image/png');
+    } finally { URL.revokeObjectURL(url); }
+  }
+  // PDFs destas páginas levam nome, CNPJ e endereço do condomínio no cabeçalho.
+  const paginasCondominio = ['condominio','prestacao','contatos','simulacoes','checklist','recibos'];
+  const formasPagamento = ['Pix','Dinheiro','Transferência bancária','Boleto','Cartão','Cheque','Outra'];
+  function extenso(centavos) {
+    const un = ['zero','um','dois','três','quatro','cinco','seis','sete','oito','nove','dez','onze','doze','treze','catorze','quinze','dezesseis','dezessete','dezoito','dezenove'];
+    const dez = ['','','vinte','trinta','quarenta','cinquenta','sessenta','setenta','oitenta','noventa'];
+    const cen = ['','cento','duzentos','trezentos','quatrocentos','quinhentos','seiscentos','setecentos','oitocentos','novecentos'];
+    const ate999 = n => {
+      if (n === 100) return 'cem';
+      const c = Math.floor(n/100), r = n%100, p = [];
+      if (c) p.push(cen[c]);
+      if (r) p.push(r < 20 ? un[r] : dez[Math.floor(r/10)] + (r%10 ? ' e ' + un[r%10] : ''));
+      return p.join(' e ');
+    };
+    const inteiro = n => {
+      if (n === 0) return 'zero';
+      const mi = Math.floor(n/1e6), mil = Math.floor(n%1e6/1000), resto = n%1000, partes = [];
+      if (mi) partes.push(ate999(mi) + (mi === 1 ? ' milhão' : ' milhões'));
+      if (mil) partes.push(mil === 1 ? 'mil' : ate999(mil) + ' mil');
+      if (resto) partes.push(ate999(resto));
+      // "e" só antes da última parte quando ela é menor que 100 ou centena exata (ex.: mil e quinhentos).
+      return partes.reduce((txt, parte, i) => i === 0 ? parte : txt + (i === partes.length-1 && resto && (resto < 100 || resto%100 === 0) ? ' e ' : ' ') + parte, '');
+    };
+    const reais = Math.floor(centavos/100), cents = centavos%100, partes = [];
+    if (reais) partes.push(inteiro(reais) + (reais === 1 ? ' real' : reais >= 1e6 && reais%1e6 === 0 ? ' de reais' : ' reais'));
+    if (cents) partes.push(inteiro(cents) + (cents === 1 ? ' centavo' : ' centavos'));
+    return partes.join(' e ') || 'zero real';
+  }
   let estado = null, pagina = 'inicio', ocupado = false, editar = null, previa = null, exportacao = [];
-  let busca = '', statusFiltro = 'todos';
+  let busca = '', statusFiltro = 'todos', previaExtrato = null;
   let popupPendente = null;
   let loadingOrigem = null;
   let diaAvisos = '';
@@ -34,7 +135,7 @@
   const dataBR = s => s ? s.split('-').reverse().join('/') : '—';
   const hoje = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'America/Sao_Paulo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
   const periodo = () => $('ano').value + '-' + $('mes').value;
-  const escopo = () => pagina === 'condominio' ? 'condominio' : $('pessoa').value;
+  const escopo = () => ['condominio','prestacao'].includes(pagina) ? 'condominio' : $('pessoa').value;
   function dataISO(valor) {
     const texto = String(valor).trim();
     if (!texto) return '';
@@ -101,7 +202,7 @@
     pendente.resolve(resultado);
   }
   function validarPopup(opcoes, valor) {
-    if (opcoes.tipo) {
+    if (['date','month'].includes(opcoes.tipo)) {
       const iso = opcoes.tipo === 'month' ? valor + '-01' : valor;
       const d = new Date(iso + 'T12:00:00Z');
       if (!/^\d{4}-\d{2}-\d{2}$/.test(iso) || isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== iso ||
@@ -199,6 +300,13 @@
   }
   function painelFinanceiro(es) {
     const r = resumo(es);
+    if (es === 'condominio') {
+      // Condomínio é controlado pelo extrato: o que vale é o que entrou e saiu da conta.
+      const res = r.caixaEntrada-r.caixaSaida;
+      return '<div class="cards">'+card('Entradas',r.caixaEntrada,'positivo')+card('Saídas',r.caixaSaida,'negativo')+
+        card('Resultado do período',res,res<0?'negativo':'positivo')+card('Saldo final em caixa',r.saldoFinal,r.saldoFinal<0?'negativo':'positivo')+'</div>'+
+        (r.receber||r.pagar||r.atrasados?'<div class="cards">'+card('A receber',r.receber,'positivo')+card('A pagar',r.pagar,'negativo')+card('Vencidos / pendentes',r.atrasados,'negativo')+'</div>':'');
+    }
     return '<div class="cards">'+card('Entradas previstas',r.entradas,'positivo')+card('Saídas previstas',r.saidas,'negativo')+card('Resultado previsto',r.resultado,r.resultado<0?'negativo':'positivo')+
       card('A receber',r.receber,'positivo')+card('A pagar',r.pagar,'negativo')+card('Vencidos / pendentes',r.atrasados,'negativo')+'</div>'+
       '<div class="cards">'+card('Saldo inicial de caixa',r.saldoInicial)+card('Entradas no caixa',r.caixaEntrada,'positivo')+
@@ -342,6 +450,200 @@
     return tabela(['Mês','Entradas previstas','Saídas previstas','Resultado previsto','Entradas caixa','Saídas caixa','Saldo inicial','Saldo final'],
       estado.resumo[es].map(r=>[e(meses[Number(r.mes.slice(5))-1]),...['entradas','saidas','resultado','caixaEntrada','caixaSaida','saldoInicial','saldoFinal'].map(k=>'<span class="numero">'+brl(r[k])+'</span>')]));
   }
+  const anexoMaxBytes = 3 * 1024 * 1024, anexoTipos = ['application/pdf','image/jpeg','image/png'];
+  function comprovanteTexto(l) {
+    const n = (l.anexos || []).length;
+    return n ? n+' anexo(s)' : l.comprovante ? 'Link informado' : 'Sem comprovante';
+  }
+  function anexosHtml(l, editavel) {
+    const links = (l.anexos || []).map(a=>'<small><a href="'+e(a.url)+'" target="_blank" rel="noopener noreferrer">'+e(a.nome)+'</a>'+
+      (editavel?' <button type="button" class="secundario nao-imprimir" data-acao="remover-anexo" data-id="'+e(l.id)+'" data-anexo="'+e(a.id)+'" aria-label="Remover vínculo do anexo '+e(a.nome)+'">×</button>':'')+'</small>').join('');
+    const link = l.comprovante ? '<small><a href="'+e(l.comprovante)+'" target="_blank" rel="noopener noreferrer">Link do comprovante</a></small>' : '';
+    return '<strong>'+e(comprovanteTexto(l))+'</strong>'+links+link;
+  }
+  function ultimoDia(mes) {
+    return mes+'-'+String(new Date(Date.UTC(Number(mes.slice(0,4)),Number(mes.slice(5)),0)).getUTCDate()).padStart(2,'0');
+  }
+  function agruparCategorias(movimentos, tipo) {
+    const grupos = new Map();
+    movimentos.filter(l=>l.tipo===tipo).forEach(l=>{
+      const k = l.categoria || 'Sem categoria';
+      const g = grupos.get(k) || {quantidade:0, valor:0};
+      g.quantidade++; g.valor += l.valor; grupos.set(k,g);
+    });
+    return Array.from(grupos.entries()).sort((a,b)=>b[1].valor-a[1].valor);
+  }
+  const limpar = s => String(s||'').replace(/\s+/g,' ').trim();
+  const nomePessoa = s => limpar(s).replace(/^[\d.\/-]+\s+/,'');
+  const descricaoLanc = l => nomePessoa(limpar(l.nome).replace(/^(Recebido|Pago) — /,''));
+  const contadorCard = (nome, n, classe='') => '<div class="card"><small>'+e(nome)+'</small><span class="valor '+e(classe)+'">'+n+'</span></div>';
+  // Prestação de contas em regime de caixa: usa a data real de pagamento/recebimento do condomínio.
+  function prestacaoContas() {
+    const mensal = $('visao').value === 'mensal';
+    const ini = mensal ? periodo()+'-01' : $('ano').value+'-01-01';
+    const fim = mensal ? ultimoDia(periodo()) : $('ano').value+'-12-31';
+    const rotulo = mensal ? meses[Number($('mes').value)-1]+' de '+$('ano').value : 'Ano '+$('ano').value;
+    const cfg = estado.db.config.saldos.condominio;
+    const ls = estado.db.lancamentos.filter(l=>l.escopo==='condominio');
+    const sinal = l => l.tipo==='entrada' ? l.valor : -l.valor;
+    const intro = '<div class="visao-intro"><div><h2>Prestação de contas · '+e(rotulo)+'</h2><p class="muted">Relatório oficial do Edifício Lisboa para assembleia, com entradas, saídas, comprovantes e saldo.</p></div>'+
+      '<div class="acoes">'+botao('csv','Exportar CSV','','secundario')+botao('abrir-pdf','Abrir PDF','','secundario')+botao('imprimir','Baixar PDF','','secundario')+
+      '<button class="secundario nao-imprimir" data-pagina="condominio">Ir ao financeiro</button></div></div>';
+    if (fim < cfg.data) {
+      exportacao = [];
+      return intro+'<p class="aviso">Período anterior à data de início do saldo do condomínio ('+dataBR(cfg.data)+'). Ajuste em Administração → Configurações ou escolha outro período.</p>';
+    }
+    const inicio = ini < cfg.data ? cfg.data : ini;
+    const pagos = ls.filter(l=>l.pagamento && l.pagamento>=cfg.data);
+    const saldoAnterior = pagos.filter(l=>l.pagamento<inicio).reduce((t,l)=>t+sinal(l),cfg.valor);
+    const mov = pagos.filter(l=>l.pagamento>=inicio && l.pagamento<=fim)
+      .sort((a,b)=>a.pagamento.localeCompare(b.pagamento)||a.nome.localeCompare(b.nome));
+    const soma = tipo => mov.filter(l=>l.tipo===tipo).reduce((t,l)=>t+l.valor,0);
+    const entradas = soma('entrada'), saidas = soma('saida'), saldoFinal = saldoAnterior+entradas-saidas;
+    const pendentes = ls.filter(l=>!l.pagamento && (mensal ? l.competencia===periodo() : l.competencia.startsWith($('ano').value+'-')))
+      .sort((a,b)=>(a.vencimento||'9999-12-31').localeCompare(b.vencimento||'9999-12-31')||a.nome.localeCompare(b.nome));
+    const somaPend = (tipo,so) => pendentes.filter(l=>l.tipo===tipo && (!so || (l.vencimento && l.vencimento<hoje()))).reduce((t,l)=>t+l.valor,0);
+    const saidasSem = mov.filter(l=>l.tipo==='saida' && !(l.anexos||[]).length && !l.comprovante).length;
+    const pct = (v,t) => t ? (v*100/t).toFixed(1).replace('.',',')+'%' : '—';
+    const num = v => '<span class="numero">'+brl(v)+'</span>';
+    const grupos = (tipo,chave) => {
+      const m = new Map();
+      mov.filter(l=>l.tipo===tipo).forEach(l=>{
+        const k = chave(l) || 'Sem identificação', g = m.get(k) || {quantidade:0, valor:0};
+        g.quantidade++; g.valor += l.valor; m.set(k,g);
+      });
+      return Array.from(m.entries()).sort((a,b)=>b[1].valor-a[1].valor||a[0].localeCompare(b[0]));
+    };
+    const totalLinha = (n,v) => ['<strong>Total</strong>',String(n),'<strong class="numero">'+brl(v)+'</strong>',''];
+    const categoriasSaida = () => {
+      const g = grupos('saida',l=>l.categoria), n = mov.filter(l=>l.tipo==='saida').length;
+      const linhas = g.map(([cat,d])=>[e(cat),String(d.quantidade),num(d.valor),pct(d.valor,saidas),botao('renomear-categoria','Renomear categoria',cat,'secundario')]);
+      if (g.length) linhas.push(totalLinha(n,saidas).concat(['']));
+      return '<section class="bloco"><h2>Saídas por categoria</h2>'+tabela(['Categoria','Pagamentos','Valor','% das saídas','Ações'],linhas)+
+        '<p class="muted nao-imprimir">Para ajustar o nome de uma categoria em todos os lançamentos do condomínio, use Renomear categoria.</p></section>';
+    };
+    const moradores = () => {
+      const es = mov.filter(l=>l.tipo==='entrada');
+      const pagadores = new Set(es.map(l=>nomePessoa(l.unidade||l.nome).toLowerCase())).size;
+      const mesesComEntrada = Math.max(1,new Set(es.map(l=>l.pagamento.slice(0,7))).size);
+      return '<section class="bloco"><h2>Entradas do período</h2><div class="cards">'+card('Total recebido',entradas,'positivo')+
+        contadorCard('Recebimentos',es.length)+contadorCard('Moradores / origens distintos',pagadores)+card('Média mensal recebida',Math.round(entradas/mesesComEntrada),'positivo')+'</div>'+
+        '<p class="info">As entradas são Pix de moradores identificados no extrato bancário.</p></section>';
+    };
+    const favorecidos = () => {
+      const m = new Map();
+      mov.filter(l=>l.tipo==='saida').forEach(l=>{
+        const k = nomePessoa(descricaoLanc(l)) || 'Sem identificação', g = m.get(k) || {quantidade:0, valor:0, cats:new Set()};
+        g.quantidade++; g.valor += l.valor; g.cats.add(l.categoria||'Sem categoria'); m.set(k,g);
+      });
+      const g = Array.from(m.entries()).sort((a,b)=>b[1].valor-a[1].valor).slice(0,10);
+      return '<section class="bloco"><h2>Principais favorecidos das saídas</h2>'+tabela(['Favorecido','Categoria','Pagamentos','Valor pago','% das saídas','Ações'],
+        g.map(([nome,d])=>[e(nome),e(Array.from(d.cats).join(', ')),String(d.quantidade),num(d.valor),pct(d.valor,saidas),botao('finalidade-favorecido','Definir finalidade',nome,'secundario')]))+
+        '<p class="muted nao-imprimir">Use Definir finalidade para explicar no relatório a que se refere cada pagamento, por exemplo reembolso de cartão de crédito de reformas.</p></section>';
+    };
+    const evolucao = () => {
+      if (mensal) return '';
+      const linhas = [];
+      for (let i=1;i<=12;i++) {
+        const mes = $('ano').value+'-'+String(i).padStart(2,'0'), de = mes+'-01', ate = ultimoDia(mes);
+        if (ate < cfg.data || de > hoje()) continue;
+        const inicioMes = de < cfg.data ? cfg.data : de;
+        const ini0 = pagos.filter(l=>l.pagamento<inicioMes).reduce((t,l)=>t+sinal(l),cfg.valor);
+        const doMes = pagos.filter(l=>l.pagamento>=inicioMes && l.pagamento<=ate);
+        const ent = doMes.filter(l=>l.tipo==='entrada').reduce((t,l)=>t+l.valor,0), sai = doMes.filter(l=>l.tipo==='saida').reduce((t,l)=>t+l.valor,0);
+        linhas.push([e(meses[i-1]),num(ini0),num(ent),num(sai),num(ent-sai),'<strong class="numero">'+brl(ini0+ent-sai)+'</strong>']);
+      }
+      return '<section class="bloco"><h2>Evolução mensal do caixa</h2>'+tabela(['Mês','Saldo anterior','Valor de entradas','Valor de saídas','Resultado do mês','Saldo final'],linhas)+'</section>';
+    };
+    const totalSaidas = mov.filter(l=>l.tipo==='saida').length;
+    const simulacoes = (estado.db.simulacoes||[]).slice().sort((a,b)=>b.data.localeCompare(a.data)||a.nome.localeCompare(b.nome));
+    const saldoHoje = saldoSimulacao();
+    exportacao = mov.map(l=>({Data:l.pagamento,Descricao:descricaoLanc(l),Tipo:l.tipo,Categoria:l.categoria,Unidade:nomePessoa(l.unidade),Conta:l.conta,
+      Valor:decimal(l.valor),Competencia:l.competencia,Comprovante:comprovanteTexto(l),Observacao:l.obs}));
+    return intro+
+      '<section class="bloco"><h2>Resumo financeiro do período</h2><div class="cards">'+card('Saldo anterior',saldoAnterior)+card('Total de entradas',entradas,'positivo')+
+        card('Total de saídas',saidas,'negativo')+card('Resultado do período',entradas-saidas,entradas-saidas<0?'negativo':'positivo')+card('Saldo final',saldoFinal,saldoFinal<0?'negativo':'positivo')+'</div>'+
+        '<p class="info">Período de '+dataBR(inicio)+' a '+dataBR(fim)+'. Regime de caixa: considera somente valores efetivamente pagos ou recebidos na data da baixa. Saldo anterior parte do saldo configurado em '+dataBR(cfg.data)+'. Confira com o extrato bancário antes da assembleia.</p></section>'+
+      evolucao()+moradores()+categoriasSaida()+favorecidos()+
+      '<section class="bloco"><h2>Pendências do período (a receber e a pagar)</h2><div class="cards">'+card('A receber',somaPend('entrada'),'positivo')+
+        card('A pagar',somaPend('saida'),'negativo')+card('Inadimplência / vencidos a receber',somaPend('entrada',true),'negativo')+
+        card('Contas vencidas a pagar',somaPend('saida',true),'negativo')+'</div>'+
+        (pendentes.length?tabela(['Vencimento','Descrição','Unidade','Tipo','Valor','Situação'],pendentes.map(l=>[dataBR(l.vencimento),e(descricaoLanc(l)),e(nomePessoa(l.unidade)),
+          l.tipo==='entrada'?'Entrada a receber':'Saída a pagar',num(l.valor),
+          statusLancamento(l)==='atrasado'?'Vencido · sem baixa':'Pendente'])):'<p class="info">Nenhuma pendência no período.</p>')+'</section>'+
+      (simulacoes.length?'<section class="bloco"><h2>Obras e gastos extraordinários em simulação (para deliberação)</h2>'+
+        tabela(['Cenário','Data de referência','Custo total','Saldo projetado hoje','Observações'],simulacoes.map(r=>[e(r.nome),dataBR(r.data),
+          num(totalSimulacao(r)),num(saldoHoje===null?null:saldoHoje-totalSimulacao(r)),e(r.obs)]))+
+        '<p class="info">Cenários são estimativas para discussão e não representam despesa aprovada ou realizada.</p></section>':'')+
+      '<section class="bloco"><h2>Movimentação detalhada e comprovantes</h2><div class="cards">'+
+        contadorCard('Saídas com comprovante',(totalSaidas-saidasSem)+' de '+totalSaidas,saidasSem?'negativo':'positivo')+contadorCard('Lançamentos no período',mov.length)+'</div>'+
+        '<p class="info">As entradas (Pix de moradores) são comprovadas pelo extrato bancário. Anexe nota, recibo ou comprovante nas saídas.</p>'+
+        tabela(['Data','Descrição','Categoria','Morador / origem','Valor de entrada','Valor de saída','Comprovante','Ações'],mov.map(l=>[
+          dataBR(l.pagamento),e(descricaoLanc(l))+(l.obs&&!/^Extrato banc/.test(l.obs)?'<small>'+e(l.obs)+'</small>':''),e(l.categoria||'Sem categoria'),e(nomePessoa(l.unidade)),
+          l.tipo==='entrada'?num(l.valor):'',l.tipo==='saida'?num(l.valor):'',
+          l.tipo==='entrada'&&!(l.anexos||[]).length&&!l.comprovante?'—':anexosHtml(l,true),botao('anexar','Anexar comprovante',l.id,'secundario')]).concat(mov.length?[['','<strong>Total do período</strong>','','',
+          '<strong class="numero">'+brl(entradas)+'</strong>','<strong class="numero">'+brl(saidas)+'</strong>','','']]:[]))+'</section>';
+  }
+  const acoesExtrato = {criar:'Novo lançamento', conciliar:'Dar baixa em lançamento existente', jaRegistrado:'Já registrado', jaImportado:'Já importado'};
+  function extratoHtml() {
+    let html = '<section class="bloco"><h2>Extrato bancário (CSV) · Edifício Lisboa</h2>'+
+      '<p>Importa os lançamentos retroativos do extrato da conta corrente, já pagos na data real. Lançamentos manuais com mesmo valor e mês são conciliados, sem duplicar. O arquivo é lido só no navegador e no servidor, em memória.</p>'+
+      '<div class="filtros"><label>Arquivo CSV do extrato<input id="extrato-arquivo" type="file" accept=".csv,.txt,text/csv"></label></div>'+botao('prever-extrato','Gerar prévia do extrato')+'</section>';
+    if (!previaExtrato) return html;
+    const d = previaExtrato.dados, cont = k => d.registros.filter(r=>r.acao===k).length;
+    const dif = d.saldoConfigurado.valor !== d.saldoAnterior || d.saldoConfigurado.data !== d.inicio;
+    html += '<section class="bloco"><h2>Prévia do extrato · '+e(dataBR(d.inicio))+' a '+e(dataBR(d.fim))+'</h2><div class="cards">'+
+      card('Saldo anterior (calculado do extrato)',d.saldoAnterior)+card('Saldo final do extrato',d.saldoFinal)+card('Saldo atual no sistema',d.saldoSistema)+
+      contadorCard('Novos lançamentos',cont('criar'))+contadorCard('A conciliar',cont('conciliar'))+contadorCard('Já registrados',cont('jaRegistrado')+cont('jaImportado'))+'</div>'+
+      '<div class="aviso"><ul>'+d.avisos.map(a=>'<li>'+e(a)+'</li>').join('')+'</ul></div>'+
+      '<p><label><span><input type="checkbox" id="extrato-saldo" '+(dif?'checked':'')+'> Ajustar o saldo inicial do condomínio para '+brl(d.saldoAnterior)+' em '+e(dataBR(d.inicio))+
+      ' (atual: '+brl(d.saldoConfigurado.valor)+' em '+e(dataBR(d.saldoConfigurado.data))+'). Necessário para o saldo de caixa bater com o extrato.</span></label></p>'+
+      tabela(['Importar','Data','Favorecido / origem','Valor','Categoria sugerida','Ação'],d.registros.map((r,i)=>[
+        '<input type="checkbox" aria-label="Importar '+e(r.descricao)+'" data-extrato="'+i+'" '+(['criar','conciliar'].includes(r.acao)?'checked':'disabled')+'>',
+        dataBR(r.data),e(r.descricao)+'<small>'+e(r.historico)+'</small>',
+        '<strong class="'+(r.tipo==='entrada'?'positivo':'negativo')+'">'+(r.tipo==='entrada'?'':'-')+brl(r.valor)+'</strong>',e(r.categoria),
+        e(acoesExtrato[r.acao])+(r.alvoNome?'<small>'+e(r.alvoNome)+'</small>':'')]));
+    const manuais = manuaisNoPeriodo(d);
+    if (manuais.length) html += '<h3>Usar somente o extrato</h3><p class="aviso">Há '+manuais.length+' lançamento(s) do condomínio digitados à mão ou de planilha entre '+
+      e(d.inicio.slice(0,7))+' e '+e(d.fim.slice(0,7))+'. O botão exclui todos eles e refaz a prévia, para o extrato entrar completo e sem duplicar. Lançamentos de serviços e os já importados do extrato são mantidos.</p>'+
+      botao('excluir-manuais-periodo','Excluir lançamentos manuais do período e usar só o extrato','','perigo');
+    if (d.semCorrespondencia.length) html += '<h3>Lançamentos pagos sem correspondência no extrato</h3><p class="aviso">Já constam como pagos e não aparecem no extrato. Se forem duplicados ou incorretos, edite ou exclua no Financeiro; até lá, entram no saldo do sistema.</p>'+
+      tabela(['Excluir','Pagamento','Descrição','Tipo','Valor'],d.semCorrespondencia.map(r=>['<input type="checkbox" data-duplicado="'+e(r.id)+'" aria-label="Excluir '+e(r.nome)+'">',
+        dataBR(r.pagamento),e(r.nome),e(r.tipo==='entrada'?'Entrada':'Saída'),brl(r.valor)]))+
+      botao('excluir-duplicados','Excluir lançamentos marcados','','perigo');
+    if (d.pendentesPeriodo.length) html += '<h3>Lançamentos pendentes do período sem correspondência</h3>'+
+      tabela(['Competência','Descrição','Tipo','Valor'],d.pendentesPeriodo.map(r=>[e(r.competencia),e(r.nome),e(r.tipo==='entrada'?'Entrada':'Saída'),brl(r.valor)]));
+    return html+'<p><label><span><input type="checkbox" id="confirma-extrato"> Conferi o extrato, as categorias sugeridas, as conciliações e o saldo inicial. Autorizo importar os itens selecionados.</span></label></p>'+
+      botao('importar-extrato','Importar extrato selecionado')+'</section>';
+  }
+  function manuaisNoPeriodo(d) {
+    return estado.db.lancamentos.filter(l=>l.escopo==='condominio' && l.origem!=='extrato' && l.origem!=='servicos' &&
+      l.competencia>=d.inicio.slice(0,7) && l.competencia<=d.fim.slice(0,7));
+  }
+  async function lerExtratoArquivo(arquivo) {
+    if (!arquivo) throw new Error('Selecione o arquivo CSV do extrato.');
+    if (arquivo.size > 400000) throw new Error('Arquivo acima de 400 KB.');
+    const bytes = await arquivo.arrayBuffer();
+    try { return new TextDecoder('utf-8',{fatal:true}).decode(bytes); }
+    catch (_) { return new TextDecoder('windows-1252').decode(bytes); }
+  }
+  function lerArquivo(arquivo) {
+    return new Promise((resolve,reject)=>{
+      const leitor = new FileReader();
+      leitor.onload = () => resolve(String(leitor.result).split(',')[1] || '');
+      leitor.onerror = () => reject(new Error('Não foi possível ler o arquivo.'));
+      leitor.readAsDataURL(arquivo);
+    });
+  }
+  function escolherArquivo() {
+    return new Promise(resolve=>{
+      const input = document.createElement('input');
+      input.type = 'file'; input.accept = '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png';
+      input.addEventListener('change',()=>resolve(input.files[0]||null),{once:true});
+      input.addEventListener('cancel',()=>resolve(null),{once:true});
+      input.click();
+    });
+  }
   function renderizar() {
     $('titulo').textContent = titulos[pagina];
     $('pessoa-label').hidden = !['pessoal','servicos'].includes(pagina);
@@ -367,6 +669,10 @@
       const pendentes=estado.db.checklist.filter(r=>r.status!=='ok'||(r.proxima&&r.proxima<hoje())).length;
       html+='<section class="visao-checklist"><p><strong>Manutenção do condomínio</strong><br>'+pendentes+' itens pendentes ou com próxima verificação vencida (independentemente do período).</p>'+
         '<button class="secundario nao-imprimir" data-pagina="checklist">Ver checklist</button></section>';
+    } else if (pagina === 'prestacao') {
+      html = prestacaoContas();
+    } else if (pagina === 'recibos') {
+      html = recibosHtml();
     } else if (['pessoal','condominio'].includes(pagina)) {
       const es=escopo();
       const filtrados=lancamentosFiltrados()
@@ -377,7 +683,8 @@
       exportacao=filtrados.map(l=>({Pessoa:nomes[l.escopo],Competencia:l.competencia,Descricao:l.nome,Tipo:l.tipo,Categoria:l.categoria,
         Unidade:l.unidade,Conta:l.conta,Valor:decimal(l.valor),Meta:decimal(l.meta),Vencimento:l.vencimento,Pagamento:l.pagamento,Situacao:statusLancamento(l),Observacao:l.obs}));
       html='<h2>'+e(nomes[es])+'</h2>'+painelFinanceiro(es)+
-        '<p class="info">Indicadores consideram o período inteiro, não a busca abaixo. “Previsto” usa competência; “caixa” usa pagamento/recebimento. Saldo inicial é configurado com base no extrato.</p>'+
+        '<p class="info">'+(es==='condominio'?'Valores pagos e recebidos no período, conforme o extrato. A receber e a pagar só aparecem quando há pendências. Os indicadores consideram o período inteiro, não a busca abaixo.':
+          'Indicadores consideram o período inteiro, não a busca abaixo. “Previsto” usa competência; “caixa” usa pagamento/recebimento. Saldo inicial é configurado com base no extrato.')+'</p>'+
         ($('visao').value==='anual'?anual(es):'')+barraCadastro('lancamentos')+
         '<div class="acoes">'+botao('copiar','Copiar este mês para outro','','secundario')+
         (es!=='condominio'?botao('gerar','Gerar subtotal de serviços do mês','','secundario'):'')+'</div>'+
@@ -398,7 +705,8 @@
             dataBR(l.vencimento),dataBR(l.pagamento),'<span class="status '+st+'">'+(st==='ok'?(l.tipo==='entrada'?'Recebido':'Pago'):st==='atrasado'?'<span aria-hidden="true">⚠ </span>Vencido · sem baixa':'Pendente')+'</span>',
             botao('pagamento',l.pagamento?'Estornar baixa':'Registrar baixa',l.id,'secundario')+
             (l.origem==='servicos'?'':botao('editar','Editar',l.id,'secundario')+botao('excluir','Excluir',l.id,'perigo'))+
-            (l.comprovante?'<a href="'+e(l.comprovante)+'" target="_blank" rel="noopener noreferrer">Comprovante</a>':'')];
+            (es==='condominio'&&l.origem!=='servicos'?botao('anexar','Anexar comprovante',l.id,'secundario')+anexosHtml(l,true):
+              l.comprovante?'<a href="'+e(l.comprovante)+'" target="_blank" rel="noopener noreferrer">Comprovante</a>':'')];
         }),filtrados.map(l=>statusLancamento(l)==='atrasado'?'linha-vencida':''));
       if (es!=='condominio') html+='<p class="aviso">Serviços digitais são uma despesa separada por cartão. Ao lançar uma fatura completa, desconte o subtotal de serviços já gerado para não contabilizar duas vezes.</p>';
     } else if (pagina === 'servicos') {
@@ -466,7 +774,13 @@
       }
       $('rodape').textContent='Revisão '+estado.db.revisao+' · IPTV · Posição em '+dataBR(hoje());
     } else if (pagina==='config') {
-      html='<section class="bloco"><h2>Pasta privada no Drive</h2><p><a href="'+e(estado.pastaUrl)+'" target="_blank" rel="noopener noreferrer">Abrir pasta exclusiva do sistema</a></p>'+
+      html='<section class="bloco"><h2>Assinatura do síndico</h2><p>Usada nos PDFs do condomínio (prestação de contas, relatórios e recibos de recebimento), acima do nome de '+e(CONDOMINIO.sindico)+'. '+
+        'Fotografe a assinatura em papel branco, com boa luz. O sistema remove o fundo e deixa o traço como caneta azul.</p>'+
+        '<div class="assinatura-previa" style="background:#fff;border:1px dashed #9aa8bd;border-radius:8px;padding:12px;max-width:420px;min-height:70px;display:flex;align-items:center;justify-content:center">'+
+        '<img id="assinatura-img" alt="Assinatura cadastrada" style="max-width:100%;max-height:120px" hidden><small id="assinatura-status" class="muted">Carregando…</small></div>'+
+        '<p class="muted">A imagem fica somente na pasta privada do sistema no seu Drive, não no código publicado.</p>'+
+        '<div class="acoes">'+botao('enviar-assinatura','Enviar foto da assinatura')+botao('remover-assinatura','Remover assinatura','','perigo')+'</div></section>'+
+        '<section class="bloco"><h2>Pasta privada no Drive</h2><p><a href="'+e(estado.pastaUrl)+'" target="_blank" rel="noopener noreferrer">Abrir pasta exclusiva do sistema</a></p>'+
         '<p>Os dados ficam em arquivos JSON versionados. Cada gravação preserva as versões anteriores; o sistema não compartilha arquivos nem altera as planilhas originais.</p>'+botao('backup','Baixar backup JSON','','secundario')+'</section>'+
         '<section class="bloco"><h2>Saldos iniciais e cartão padrão</h2><p>Informe o saldo imediatamente anterior à data de início, com base no extrato bancário. Movimentos pagos anteriores a essa data não entram no caixa. Períodos anteriores aparecem como não disponíveis.</p>'+
         '<p>Cartão padrão: <strong>'+e(estado.db.config.cartao)+'</strong></p>'+tabela(['Pessoa / entidade','Data de início','Saldo anterior'],Object.keys(nomes).map(es=>[
@@ -484,10 +798,12 @@
             r.registro.valor==null?'—':brl(r.registro.valor),e(r.jaImportado?'Já importado':r.registro.obs)]))+
           '<p><label><span><input type="checkbox" id="confirma-importacao"> Conferi valores, ano, duplicatas, avisos e permissões. Autorizo importar os itens selecionados como pendentes.</span></label></p>'+botao('importar','Importar seleção');
       }
+      html+=extratoHtml();
     }
     $('conteudo').innerHTML=html;
     atualizarSelecaoBaixa();
     if ($('status-filtro')) $('status-filtro').value=statusFiltro;
+    if (pagina==='config' && $('assinatura-status')) mostrarAssinatura();
     if (previa && pagina==='importacao') { $('fonte').value=previa.opcoes.fonte;$('fonte-id').value=previa.opcoes.fonteId||''; }
   }
 
@@ -552,6 +868,126 @@
     previaSimulacao();
     $('campos').scrollTop=0;
   }
+  function lancamentosDoFavorecido(nome) {
+    return estado.db.lancamentos.filter(l=>l.escopo==='condominio' && l.tipo==='saida' && l.pagamento && l.origem!=='servicos' && nomePessoa(descricaoLanc(l))===nome);
+  }
+  function abrirFinalidade(nome) {
+    if (ocupado) return;
+    const alvos = lancamentosDoFavorecido(nome);
+    if (!alvos.length) throw new Error('Nenhum pagamento encontrado para este favorecido. Atualize a página.');
+    const reembolso = /diego paiva/i.test(nome);
+    editar = {colecao:'finalidade', ids:alvos.map(l=>l.id)};
+    $('editor-titulo').textContent = 'Finalidade · '+nome;
+    $('campos').innerHTML = '<div class="inteiro"><p class="info">Vale para '+alvos.length+' pagamento(s) a '+e(nome)+', somando '+brl(alvos.reduce((t,l)=>t+l.valor,0))+', em todos os períodos. A descrição aparece sob cada lançamento no relatório.</p></div>'+
+      campo('categoria','Categoria no relatório',reembolso?'Reembolso de cartão de crédito (reformas)':alvos[0].categoria||'','text',true)+
+      campo('obs','Finalidade / descrição',reembolso?'Reembolso ao síndico por pagamentos de reformas do condomínio realizados no cartão de crédito.':'','textarea',true);
+    $('erro-editor').hidden = true; $('editor').showModal(); $('campos').scrollTop = 0;
+  }
+  const numeroRecibo = n => String(n).padStart(4,'0');
+  const dataExtensa = iso => { const [a,m,d] = iso.split('-'); return Number(d)+' de '+meses[Number(m)-1].toLowerCase()+' de '+a; };
+  const ordemNomes = lista => Array.from(new Set(lista.filter(Boolean))).sort((a,b)=>a.localeCompare(b,'pt-BR'));
+  function moradoresConhecidos() {
+    return ordemNomes(estado.db.lancamentos.filter(l=>l.escopo==='condominio'&&l.tipo==='entrada').map(l=>nomePessoa(l.unidade||descricaoLanc(l))));
+  }
+  function prestadoresConhecidos() {
+    return ordemNomes((estado.db.contatos||[]).map(c=>limpar(c.nome)).concat(
+      estado.db.lancamentos.filter(l=>l.escopo==='condominio'&&l.tipo==='saida'&&l.origem!=='servicos').map(l=>nomePessoa(descricaoLanc(l)))));
+  }
+  const opcoesPessoas = tipo => (tipo==='pagamento'?prestadoresConhecidos():moradoresConhecidos()).map(n=>'<option value="'+e(n)+'"></option>').join('');
+  function reciboDeLancamento(l) {
+    const entrada = l.tipo === 'entrada', cat = (l.categoria||'').trim();
+    const mesRef = meses[Number(l.competencia.slice(5))-1].toLowerCase()+'/'+l.competencia.slice(0,4);
+    const finalidade = l.obs && !/^Extrato banc/.test(l.obs) ? l.obs : '';
+    const referente = entrada ? (!cat||cat==='Receitas de moradores'?'Taxa condominial':cat)+' — '+mesRef : (finalidade||cat||'Serviços prestados')+' — '+mesRef;
+    return {lancamentoId:l.id, tipo:entrada?'recebimento':'pagamento', nome:nomePessoa(entrada?(l.unidade||descricaoLanc(l)):descricaoLanc(l)),
+      documento:'', unidade:'', valor:l.valor, referente:referente.slice(0,300), data:l.pagamento, forma:l.origem==='extrato'?'Pix':'', obs:''};
+  }
+  function recibosHtml() {
+    if (!Array.isArray(estado.db.recibos)) return '<p class="aviso">Atualize também WebApp.gs para habilitar os recibos. Não prepare a base novamente.</p>';
+    const todos = estado.db.recibos, anualV = $('visao').value === 'anual';
+    const comRecibo = new Set(todos.filter(r=>r.status!=='cancelado'&&r.lancamentoId).map(r=>r.lancamentoId));
+    const candidatos = estado.db.lancamentos.filter(l=>l.escopo==='condominio'&&l.pagamento&&l.origem!=='servicos'&&!comRecibo.has(l.id)&&
+      (anualV ? l.pagamento.startsWith($('ano').value+'-') : l.pagamento.startsWith(periodo())) && passaBusca(l))
+      .sort((a,b)=>a.pagamento.localeCompare(b.pagamento)||a.nome.localeCompare(b.nome));
+    const rs = todos.slice().sort((a,b)=>b.numero-a.numero).filter(passaBusca);
+    const periodoTexto = anualV ? 'Ano '+$('ano').value : meses[Number($('mes').value)-1]+' de '+$('ano').value;
+    exportacao = rs.map(r=>({Numero:numeroRecibo(r.numero),Data:r.data,Tipo:r.tipo,Nome:r.nome,Documento:r.documento,Unidade:r.unidade,Valor:decimal(r.valor),Referente:r.referente,Forma:r.forma,Situacao:r.status,Observacao:r.obs}));
+    return '<div class="acoes">'+botao('novo-recibo','Novo recibo (manual ou vários moradores)')+botao('csv','Exportar CSV','','secundario')+'</div>'+
+      '<p class="info">Cada recibo recebe um número sequencial e sai em PDF com o cabeçalho do condomínio, dois por folha A4. Recibos não são excluídos: use Cancelar para manter a numeração. Para moradores o recibo é de recebimento; para prestadores, de pagamento.</p>'+
+      filtrosLista()+
+      '<section class="bloco"><h2>Gerar a partir dos pagamentos · '+e(periodoTexto)+'</h2>'+
+      '<p class="info">Lançamentos do condomínio já pagos ou recebidos no período e ainda sem recibo. Use mês, ano e visão acima para escolher o período. Os dados vêm do lançamento e podem ser ajustados depois em Editar.</p>'+
+      '<div class="acoes nao-imprimir"><button data-acao="marcar" data-id="recibo-lanc" class="secundario">Marcar / desmarcar todos</button>'+
+      '<button data-acao="gerar-recibos-lanc">Gerar recibos dos selecionados</button></div>'+
+      tabela(['Selecionar','Data','Nome','Tipo','Valor'],candidatos.map(l=>['<label class="selecao-baixa"><input type="checkbox" data-recibo-lanc="'+e(l.id)+'" aria-label="Selecionar '+e(l.nome)+'"></label>',
+        dataBR(l.pagamento),e(nomePessoa(l.tipo==='entrada'?(l.unidade||descricaoLanc(l)):descricaoLanc(l)))+'<small>'+e(l.categoria)+'</small>',
+        l.tipo==='entrada'?'Recebimento':'Pagamento','<strong class="'+(l.tipo==='entrada'?'positivo':'negativo')+'">'+brl(l.valor)+'</strong>']))+'</section>'+
+      '<section class="bloco"><h2>Recibos emitidos</h2>'+
+      '<div class="acoes nao-imprimir"><button data-acao="marcar" data-id="recibo-sel" class="secundario">Marcar / desmarcar todos</button>'+
+      '<button data-acao="pdf-recibos" data-id="abrir">Abrir PDF dos selecionados</button><button data-acao="pdf-recibos" data-id="baixar" class="secundario">Baixar PDF dos selecionados</button></div>'+
+      tabela(['Selecionar','Nº','Data','Tipo','Nome','Referente a','Valor','Situação','Ações'],rs.map(r=>[
+        '<label class="selecao-baixa"><input type="checkbox" data-recibo-sel="'+e(r.id)+'" aria-label="Selecionar recibo '+numeroRecibo(r.numero)+'"></label>',
+        '<strong>'+numeroRecibo(r.numero)+'</strong>',dataBR(r.data),r.tipo==='pagamento'?'Pagamento':'Recebimento',
+        e(r.nome)+(r.unidade?'<small>'+e(r.unidade)+'</small>':''),e(r.referente)+(r.forma?'<small>'+e(r.forma)+'</small>':''),
+        '<strong>'+brl(r.valor)+'</strong>','<span class="status '+(r.status==='cancelado'?'atrasado':'ok')+'">'+(r.status==='cancelado'?'Cancelado':'Emitido')+'</span>',
+        botao('pdf-recibo','Abrir PDF',r.id,'secundario')+(r.status==='cancelado'?'':botao('editar-recibo','Editar',r.id,'secundario')+botao('cancelar-recibo','Cancelar',r.id,'perigo'))]))+'</section>';
+  }
+  function abrirRecibo(id) {
+    if (ocupado) return;
+    const r = id ? (estado.db.recibos||[]).find(x=>x.id===id) : {};
+    if (!r) throw new Error('Recibo não encontrado. Atualize a página.');
+    if (r.status === 'cancelado') throw new Error('Recibo cancelado não pode ser editado.');
+    editar = {colecao:'recibos', id:id||''};
+    const tipo = r.tipo || 'recebimento', moradores = moradoresConhecidos();
+    $('editor-titulo').textContent = id ? 'Editar recibo nº '+numeroRecibo(r.numero) : 'Novo recibo';
+    let html = campo('tipo','Tipo do recibo',tipo,'text',true,[['recebimento','Recebimento · morador paga ao condomínio'],['pagamento','Pagamento · condomínio paga prestador']])+
+      '<label>Nome (escolha na lista ou digite)<input name="nome" list="lista-pessoas" maxlength="200" autocomplete="off" value="'+e(r.nome||'')+'"></label>'+
+      '<datalist id="lista-pessoas">'+opcoesPessoas(tipo)+'</datalist>'+
+      campo('documento','CPF / CNPJ (opcional)',r.documento||'')+campo('unidade','Unidade / apto (opcional)',r.unidade||'')+
+      campo('valor','Valor (R$)',r.valor?decimal(r.valor):'','text',true)+campo('data','Data do pagamento / recebimento',r.data||hoje(),'date',true)+
+      campo('referente','Referente a (ex.: Taxa condominial — dezembro/2026)',r.referente||'','text',true)+
+      campo('forma','Forma de pagamento',r.forma||'Pix','text',false,[['','Não informar']].concat(formasPagamento.map(f=>[f,f])));
+    if (!id && moradores.length) html += '<details class="inteiro"><summary>Gerar para vários moradores de uma vez</summary>'+
+      '<p class="info">Marque os moradores: será criado um recibo para cada um, com o mesmo valor, data, referência e forma de pagamento. Vale só para recibos de recebimento; o nome digitado acima é ignorado.</p>'+
+      '<div class="grade-form">'+moradores.map(n=>'<label class="selecao-baixa"><span><input type="checkbox" data-multi-morador value="'+e(n)+'"> '+e(n)+'</span></label>').join('')+'</div></details>';
+    html += campo('obs','Observações (opcional)',r.obs||'','textarea');
+    $('campos').innerHTML = html; $('erro-editor').hidden = true; $('editor').showModal(); $('campos').scrollTop = 0;
+  }
+  async function pdfRecibos(ids, abrir) {
+    if (ocupado || popupPendente || !estado || !estado.preparado) return;
+    const lista = ids.map(id=>(estado.db.recibos||[]).find(r=>r.id===id)).filter(Boolean).sort((a,b)=>a.numero-b.numero);
+    if (!lista.length) throw new Error('Selecione pelo menos um recibo.');
+    if (!window.CPRelatorios || !window.CPRelatorios.gerarRecibos) throw new Error('Atualize também Relatorios.html para gerar recibos em PDF.');
+    const agora = new Date().toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'});
+    const dados = lista.map(r=>({numero:r.numero,tipo:r.tipo,nome:r.nome,documento:r.documento,unidade:r.unidade,valorTexto:brl(r.valor),extenso:extenso(r.valor),
+      referente:r.referente,dataPagamento:dataBR(r.data),dataEmissao:dataExtensa(hoje()),forma:r.forma,obs:r.status==='cancelado'?'':r.obs,status:r.status,emitidoEm:agora}));
+    const nome = nomeArquivoPDF('recibos-edificio-lisboa-'+(lista.length===1?'n'+numeroRecibo(lista[0].numero):lista.length+'-recibos'));
+    // Reserva a aba durante o clique, antes do await, para evitar bloqueio de pop-ups.
+    const aba = abrir ? window.open('about:blank','_blank') : null;
+    if (abrir && !aba) throw new Error('O navegador bloqueou a nova aba. Permita pop-ups ou use Baixar PDF.');
+    if (aba) { aba.opener = null; aba.document.title = 'Preparando recibos'; aba.document.body.textContent = 'Preparando seu PDF… Aguarde.'; }
+    bloquear(true,'Preparando recibos…');
+    try {
+      const pdf = await window.CPRelatorios.gerarRecibos(dados, CONDOMINIO, await dadosSindico()), arquivo = pdf.output('arraybuffer');
+      if (aba) {
+        if (aba.closed) throw new Error('A aba do PDF foi fechada. Tente novamente.');
+        const url = URL.createObjectURL(new Blob([arquivo],{type:'application/pdf'}));
+        try { aba.location.replace(url); } catch (err) { URL.revokeObjectURL(url); throw err; }
+        window.addEventListener('unload',()=>URL.revokeObjectURL(url),{once:true});
+        mensagem(lista.length+' recibo(s) em PDF abertos em nova aba.'+avisoAssinatura, Boolean(avisoAssinatura));
+      } else { baixar(nome,arquivo,'application/pdf'); mensagem('PDF de '+lista.length+' recibo(s) gerado. Confira o download.'+avisoAssinatura, Boolean(avisoAssinatura)); }
+    } catch (err) { if (aba && !aba.closed) aba.close(); throw err; }
+    finally { bloquear(false); }
+  }
+  async function mostrarAssinatura(forcar = false) {
+    try {
+      const a = await carregarAssinatura(forcar);
+      if (!$('assinatura-img')) return;
+      $('assinatura-img').hidden = !a; if (a) $('assinatura-img').src = a.data;
+      $('assinatura-status').hidden = Boolean(a);
+      $('assinatura-status').textContent = 'Nenhuma assinatura cadastrada. Os PDFs saem com a linha em branco para assinar à mão.';
+    } catch (err) { if ($('assinatura-status')) $('assinatura-status').textContent = 'Não foi possível carregar: '+(err.message||err)+' Atualize também WebApp.gs.'; }
+  }
   function configurar() {
     editar={colecao:'config'};const c=estado.db.config;
     $('editor-titulo').textContent='Configurações';
@@ -588,10 +1024,16 @@
     const modelo = window.CPRelatorios.capturar($('conteudo'), {
       titulo: titulos[pagina], entidade, periodo: periodoRelatorio, filtros: filtros.join(' | '),
       emitidoEm: new Date().toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'}),
+      condominio: paginasCondominio.includes(pagina) ? CONDOMINIO : null,
+      selo: pagina === 'prestacao' ? 'PRESTAÇÃO DE CONTAS' : '',
+      declaracao: pagina === 'prestacao' ? 'Declaramos que as informações acima refletem os lançamentos registrados no sistema, em regime de caixa, devendo ser conferidas com os extratos bancários e comprovantes anexados.' : '',
+      // Todo relatório do condomínio fecha com local/data da geração e a assinatura do síndico.
+      assinaturas: pagina === 'prestacao' ? ['Síndico(a)','Conselho fiscal','Presidente da assembleia'] : paginasCondominio.includes(pagina) ? ['Síndico(a)'] : [],
+      localData: paginasCondominio.includes(pagina) ? localDataHoje() : '',
       revisao: estado.db.revisao, atualizadoEm: isNaN(dataAtualizada.getTime()) ? 'Não informado' : dataAtualizada.toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'})
     });
-    const nome = ('meu-controle-'+pagina+'-'+(entidade || 'geral')+'-'+(['iptv','simulacoes'].includes(pagina)?hoje():mensal ? periodo() : $('ano').value))
-      .normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9-]+/g,'-')+'.pdf';
+    const nome = nomeArquivoPDF(titulos[pagina]+(['pessoal','servicos'].includes(pagina)?'-'+entidade:'')+
+      (['iptv','simulacoes'].includes(pagina)?'':'-'+(mensal ? periodo() : $('ano').value)));
     // Reserva a aba durante o clique, antes do await, para evitar bloqueio de pop-ups.
     const aba = abrir ? window.open('about:blank', '_blank') : null;
     if (abrir && !aba) throw new Error('O navegador bloqueou a nova aba. Permita pop-ups para abrir o PDF ou use Baixar PDF.');
@@ -602,6 +1044,7 @@
     }
     bloquear(true, 'Preparando seu PDF…');
     try {
+      if (modelo.condominio) modelo.sindico = await dadosSindico();
       const pdf = await window.CPRelatorios.gerar(modelo);
       const dados = pdf.output('arraybuffer');
       if (aba) {
@@ -611,10 +1054,12 @@
         catch (err) { URL.revokeObjectURL(url); throw err; }
         // Mantém o arquivo disponível ao visualizador até sair desta página.
         window.addEventListener('unload', ()=>URL.revokeObjectURL(url), {once:true});
-        mensagem('PDF aberto em uma nova aba. Você pode visualizar, imprimir ou salvar pelo navegador.');
+        const aviso = modelo.condominio ? avisoAssinatura : '';
+        mensagem('PDF aberto em uma nova aba. Você pode visualizar, imprimir ou salvar pelo navegador.'+aviso, Boolean(aviso));
       } else {
         baixar(nome, dados, 'application/pdf');
-        mensagem('PDF gerado. Confira o download do navegador.');
+        const aviso = modelo.condominio ? avisoAssinatura : '';
+        mensagem('PDF gerado. Confira o download do navegador.'+aviso, Boolean(aviso));
       }
     } catch (err) {
       if (aba && !aba.closed) aba.close();
@@ -653,7 +1098,7 @@
   document.addEventListener('click',async ev=>{
     if (popupPendente) return;
     const nav=ev.target.closest('[data-pagina]');
-    if (nav&&!ocupado) { fecharMenu();selecaoBaixa.clear();pagina=nav.dataset.pagina;busca='';statusFiltro='todos';previa=null;mensagem('');renderizar();return; }
+    if (nav&&!ocupado) { fecharMenu();selecaoBaixa.clear();pagina=nav.dataset.pagina;busca='';statusFiltro='todos';previa=null;previaExtrato=null;mensagem('');renderizar();return; }
     const b=ev.target.closest('[data-acao]');if (!b||ocupado) return;
     const acao=b.dataset.acao,id=b.dataset.id;
     try {
@@ -663,6 +1108,28 @@
         busca='';statusFiltro='todos';previa=null;mensagem('');renderizar();
       }
       else if (acao==='ver-aviso') await verAviso(b.dataset.colecao,id);
+      else if (acao==='anexar') {
+        const l=estado.db.lancamentos.find(x=>x.id===id);
+        if (!l) throw new Error('Lançamento não encontrado. Atualize a página.');
+        const arquivo=await escolherArquivo();
+        if (!arquivo) return;
+        if (!anexoTipos.includes(arquivo.type)) throw new Error('Use um comprovante em PDF, JPG ou PNG.');
+        if (!arquivo.size || arquivo.size>anexoMaxBytes) throw new Error('O arquivo deve ter entre 1 byte e 3 MB.');
+        if (await abrirPopup({titulo:'Anexar comprovante?',descricao:l.nome+' · '+brl(l.valor)+'\n\nArquivo: '+arquivo.name+
+          '\n\nO arquivo será salvo na pasta privada de comprovantes do sistema, no seu Drive, sem compartilhamento.',botao:'Anexar comprovante'})) {
+          bloquear(true,'Lendo arquivo…');
+          let dados='';
+          try { dados=await lerArquivo(arquivo); } finally { bloquear(false); }
+          await alterar({acao:'anexar',id,nome:arquivo.name,mime:arquivo.type,dados},'Comprovante anexado.');
+        }
+      } else if (acao==='remover-anexo') {
+        const l=estado.db.lancamentos.find(x=>x.id===id), anexo=l&&(l.anexos||[]).find(a=>a.id===b.dataset.anexo);
+        if (!anexo) throw new Error('Anexo não encontrado. Atualize a página.');
+        if (await abrirPopup({titulo:'Remover vínculo do anexo?',descricao:l.nome+'\n'+anexo.nome+
+          '\n\nO vínculo será removido do lançamento. O arquivo continua guardado na pasta privada de comprovantes do Drive.',botao:'Remover vínculo',perigo:true})) {
+          await alterar({acao:'removerAnexo',id,anexoId:anexo.id},'Vínculo do anexo removido.');
+        }
+      }
       else if (acao==='renovar-iptv') {
         const cliente=estado.db.iptv.find(r=>r.id===id);
         if (!cliente || cliente.status!=='ativo') throw new Error('Cliente IPTV ativo não encontrado. Atualize a página.');
@@ -750,6 +1217,94 @@
       else if (acao==='prever') {
         const opcoes={fonte:$('fonte').value,fonteId:$('fonte-id').value.trim(),mes:periodo()};
         bloquear(true);try { previa=await rpc('preverImportacao',opcoes);previa.opcoes=opcoes;renderizar(); } finally { bloquear(false); }
+      } else if (acao==='prever-extrato') {
+        const csv=await lerExtratoArquivo($('extrato-arquivo').files[0]);
+        bloquear(true,'Analisando extrato…');
+        try { const r=await rpc('preverExtrato',csv); previaExtrato={dados:r.dados,revisao:r.revisao,csv}; renderizar(); }
+        finally { bloquear(false); }
+      } else if (acao==='excluir-manuais-periodo') {
+        if (!previaExtrato) throw new Error('Gere a prévia do extrato primeiro.');
+        const alvos=manuaisNoPeriodo(previaExtrato.dados), csv=previaExtrato.csv;
+        const soma=t=>brl(alvos.filter(l=>l.tipo===t).reduce((s,l)=>s+l.valor,0));
+        if (!alvos.length) throw new Error('Não há lançamentos manuais no período.');
+        if (await abrirPopup({titulo:'Excluir lançamentos manuais?',descricao:alvos.length+' lançamento(s) do condomínio serão excluídos, pagos ou pendentes.\nEntradas: '+soma('entrada')+' · Saídas: '+soma('saida')+
+          '\n\nDepois, a prévia do extrato será refeita para você importar tudo do banco. Faça um backup em Administração antes, se quiser. A versão anterior também fica guardada no Drive.',botao:'Excluir e usar só o extrato',perigo:true})) {
+          previaExtrato=null;
+          await alterar({acao:'excluirManuais',ids:alvos.map(l=>l.id)},alvos.length+' lançamento(s) excluído(s). Prévia do extrato refeita: confira e importe.');
+          bloquear(true,'Refazendo prévia…');
+          try { const r=await rpc('preverExtrato',csv); previaExtrato={dados:r.dados,revisao:r.revisao,csv}; renderizar(); }
+          finally { bloquear(false); }
+        }
+      } else if (acao==='enviar-assinatura') {
+        const arquivo = await new Promise(resolve=>{
+          const input=document.createElement('input'); input.type='file'; input.accept='image/png,image/jpeg,image/webp';
+          input.addEventListener('change',()=>resolve(input.files[0]||null),{once:true});
+          input.addEventListener('cancel',()=>resolve(null),{once:true}); input.click();
+        });
+        if (!arquivo) return;
+        bloquear(true,'Digitalizando assinatura…');
+        let png='';
+        try { png=await processarAssinatura(arquivo); } finally { bloquear(false); }
+        $('assinatura-img').src=png; $('assinatura-img').hidden=false; $('assinatura-status').hidden=true;
+        if (await abrirPopup({titulo:'Usar esta assinatura?',descricao:'Confira a prévia na tela de Configurações: o fundo deve estar transparente e o traço completo.\n\nEla substituirá a assinatura atual em todos os PDFs do condomínio.',botao:'Salvar assinatura'})) {
+          bloquear(true,'Salvando assinatura…');
+          try { await rpc('salvarAssinatura',png); } finally { bloquear(false); }
+          assinaturaCache=undefined; await mostrarAssinatura(true); mensagem('Assinatura salva na pasta privada do Drive.');
+        } else await mostrarAssinatura();
+      } else if (acao==='remover-assinatura') {
+        if (await abrirPopup({titulo:'Remover assinatura?',descricao:'Os PDFs voltarão a sair com a linha em branco para assinar à mão. O arquivo vai para a lixeira do Drive.',botao:'Remover',perigo:true})) {
+          bloquear(true,'Removendo assinatura…');
+          try { await rpc('salvarAssinatura',''); } finally { bloquear(false); }
+          assinaturaCache=undefined; await mostrarAssinatura(true); mensagem('Assinatura removida.');
+        }
+      } else if (acao==='novo-recibo') abrirRecibo('');
+      else if (acao==='editar-recibo') abrirRecibo(id);
+      else if (acao==='marcar') {
+        const caixas = Array.from(document.querySelectorAll('[data-'+id+']'));
+        const marcar = caixas.some(c=>!c.checked);
+        caixas.forEach(c=>{c.checked = marcar;});
+      } else if (acao==='gerar-recibos-lanc') {
+        const ids = Array.from(document.querySelectorAll('[data-recibo-lanc]:checked')).map(c=>c.dataset.reciboLanc);
+        if (!ids.length) throw new Error('Marque os pagamentos que devem gerar recibo.');
+        if (ids.length > 100) throw new Error('Gere no máximo 100 recibos por vez.');
+        const itens = ids.map(i=>estado.db.lancamentos.find(l=>l.id===i)).filter(Boolean).map(reciboDeLancamento);
+        if (await abrirPopup({titulo:'Gerar recibos?',descricao:itens.length+' recibo(s) serão criados com numeração sequencial.\nRecebimentos: '+itens.filter(x=>x.tipo==='recebimento').length+
+          ' · Pagamentos: '+itens.filter(x=>x.tipo==='pagamento').length+'\n\nDepois, marque-os em Recibos emitidos para gerar o PDF.',botao:'Gerar recibos'})) {
+          await alterar({acao:'gerarRecibos',itens},itens.length+' recibo(s) gerado(s). Marque-os abaixo para gerar o PDF.');
+        }
+      } else if (acao==='pdf-recibo') await pdfRecibos([id],true);
+      else if (acao==='pdf-recibos') {
+        await pdfRecibos(Array.from(document.querySelectorAll('[data-recibo-sel]:checked')).map(c=>c.dataset.reciboSel),id==='abrir');
+      } else if (acao==='cancelar-recibo') {
+        const rec = (estado.db.recibos||[]).find(r=>r.id===id);
+        if (!rec) throw new Error('Recibo não encontrado. Atualize a página.');
+        const motivo = await abrirPopup({titulo:'Cancelar recibo nº '+numeroRecibo(rec.numero)+'?',descricao:rec.nome+' · '+brl(rec.valor)+'\n\nO recibo continua na lista como cancelado e o número não é reaproveitado.',
+          tipo:'text',rotulo:'Motivo do cancelamento',valor:'',botao:'Cancelar recibo',perigo:true,validar:v=>!v.trim()?'Informe o motivo.':v.trim().length>200?'Use até 200 caracteres.':''});
+        if (motivo) await alterar({acao:'cancelarRecibo',id,motivo:motivo.trim()},'Recibo cancelado.');
+      } else if (acao==='finalidade-favorecido') {
+        abrirFinalidade(id);
+      } else if (acao==='renomear-categoria') {
+        const atual=id;
+        const novo=await abrirPopup({titulo:'Renomear categoria',descricao:'Todos os lançamentos do condomínio da categoria “'+atual+'” passarão a usar o novo nome.',
+          tipo:'text',rotulo:'Novo nome da categoria',valor:atual,botao:'Renomear',validar:v=>!v.trim()?'Informe o nome da categoria.':v.trim().length>100?'Use até 100 caracteres.':''});
+        if (novo && novo.trim()!==atual) await alterar({acao:'renomearCategoria',de:atual,para:novo.trim()},'Categoria renomeada.');
+      } else if (acao==='excluir-duplicados') {        const ids=Array.from(document.querySelectorAll('[data-duplicado]:checked')).map(el=>el.dataset.duplicado);
+        if (!ids.length) throw new Error('Marque os lançamentos que deseja excluir.');
+        if (await abrirPopup({titulo:'Excluir lançamentos manuais?',descricao:ids.length+' lançamento(s) manual(is) serão excluídos do condomínio. Use somente para os que já estão no extrato importado. A versão anterior fica guardada no Drive.',botao:'Excluir marcados',perigo:true})) {
+          previaExtrato=null;
+          await alterar({acao:'excluirManuais',ids},ids.length+' lançamento(s) excluído(s). Gere a prévia novamente para conferir o saldo.');
+        }
+      } else if (acao==='importar-extrato') {
+        if (!previaExtrato||!$('confirma-extrato').checked) throw new Error('Confira e confirme a prévia do extrato antes de importar.');
+        if (estado.db.revisao!==previaExtrato.revisao) throw new Error('Dados mudaram. Gere outra prévia do extrato.');
+        const chaves=Array.from(document.querySelectorAll('[data-extrato]:checked')).map(el=>previaExtrato.dados.registros[Number(el.dataset.extrato)].chave);
+        if (!chaves.length) throw new Error('Selecione pelo menos um item novo ou a conciliar.');
+        const ajustarSaldo=$('extrato-saldo').checked;
+        if (await abrirPopup({titulo:'Confirmar importação do extrato',descricao:chaves.length+' item(ns) selecionado(s). Os lançamentos entram já pagos/recebidos na data do extrato'+
+          (ajustarSaldo?' e o saldo inicial do condomínio será ajustado':'')+'.\n\nUma versão anterior dos dados é preservada no Drive.',botao:'Importar extrato'})) {
+          const csv=previaExtrato.csv; previaExtrato=null;
+          await alterar({acao:'importarExtrato',csv,chaves,ajustarSaldo,confirmado:true},'Extrato importado. Confira o saldo e a prestação de contas.');
+        }
       } else if (acao==='importar') {
         if (!previa||!$('confirma-importacao').checked) throw new Error('Confira e confirme a prévia antes de importar.');
         if (periodo()!==previa.opcoes.mes||$('fonte').value!==previa.opcoes.fonte||$('fonte-id').value.trim()!==previa.opcoes.fonteId) throw new Error('Filtros da fonte mudaram. Gere outra prévia.');
@@ -809,6 +1364,29 @@
     ev.preventDefault();if (!editar||ocupado) return;
     try {
       const r=Object.fromEntries(new FormData(ev.target));
+      if (editar.colecao==='recibos') {
+        const base = {tipo:r.tipo,documento:(r.documento||'').trim(),unidade:(r.unidade||'').trim(),valor:centavos(r.valor),referente:(r.referente||'').trim(),data:r.data,forma:r.forma||'',obs:(r.obs||'').trim()};
+        if (!(base.valor>0)) throw new Error('Informe um valor maior que zero.');
+        if (!base.data) throw new Error('Informe a data do pagamento / recebimento.');
+        if (!base.referente) throw new Error('Informe a que o recibo se refere.');
+        if (editar.id) {
+          if (!(r.nome||'').trim()) throw new Error('Informe o nome.');
+          await alterar({acao:'salvar',colecao:'recibos',registro:Object.assign({id:editar.id,nome:r.nome.trim()},base)},'Recibo atualizado.');
+        } else {
+          const multi = base.tipo==='recebimento' ? Array.from(ev.target.querySelectorAll('[data-multi-morador]:checked')).map(x=>x.value) : [];
+          const nomesLista = multi.length ? multi : [(r.nome||'').trim()];
+          if (!nomesLista[0]) throw new Error('Informe o nome ou marque pelo menos um morador.');
+          await alterar({acao:'gerarRecibos',itens:nomesLista.map(n=>Object.assign({},base,{nome:n},multi.length?{documento:'',unidade:''}:{}))},
+            nomesLista.length+' recibo(s) gerado(s). Marque-os em Recibos emitidos para gerar o PDF.');
+        }
+        return;
+      }
+      if (editar.colecao==='finalidade') {
+        if (!r.categoria.trim() || !r.obs.trim()) throw new Error('Informe a categoria e a finalidade.');
+        if (r.categoria.trim().length>100) throw new Error('Use até 100 caracteres na categoria.');
+        await alterar({acao:'finalidadeFavorecido',ids:editar.ids,categoria:r.categoria.trim(),obs:r.obs.trim()},'Finalidade atualizada em '+editar.ids.length+' pagamento(s).');
+        return;
+      }
       if (editar.colecao==='simulacoes') Object.keys(custosSimulacao).forEach(k=>{
         r[k]=centavos(r[k]);if(r[k]<0) throw new Error('Os custos não podem ser negativos.');
       });
@@ -857,6 +1435,7 @@
     }
   });
   document.addEventListener('change',ev=>{
+    if (ev.target.name==='tipo' && editar && editar.colecao==='recibos' && $('lista-pessoas')) $('lista-pessoas').innerHTML = opcoesPessoas(ev.target.value);
     if (ev.target.matches('[data-baixa-id]')) {
       if (ocupado || popupPendente) return;
       const id=ev.target.dataset.baixaId;
@@ -877,3 +1456,4 @@
   $('mes').innerHTML=meses.map((m,i)=>'<option value="'+String(i+1).padStart(2,'0')+'">'+m+'</option>').join('');$('mes').value=atual.slice(5,7);
   carregar();
 </script>
+

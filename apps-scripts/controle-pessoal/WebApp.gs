@@ -6,8 +6,12 @@ const CP = Object.freeze({
   pasta: 'Diego Machado - Controle Pessoal e Edificio Lisboa',
   pastaExistenteId: '1EcpSh4SOtasiFl4FW_HdG0zGm1D7sbXl',
   escopos: ['diego', 'iris', 'condominio'],
-  colecoes: ['lancamentos', 'servicos', 'contatos', 'contas', 'checklist', 'iptv', 'simulacoes'],
-  maxBytes: 4 * 1024 * 1024
+  colecoes: ['lancamentos', 'servicos', 'contatos', 'contas', 'checklist', 'iptv', 'simulacoes', 'recibos'],
+  maxBytes: 4 * 1024 * 1024,
+  anexoMaxBytes: 3 * 1024 * 1024,
+  anexoMaxPorLancamento: 10,
+  assinaturaMaxBytes: 1024 * 1024,
+  anexoTipos: ['application/pdf', 'image/jpeg', 'image/png']
 });
 function autorizar_() {
   // Nunca usar EffectiveUser como fallback para a identidade do visitante.
@@ -45,7 +49,7 @@ function vazio_() {
   const saldos = {};
   CP.escopos.forEach(e => { saldos[e] = {data: '2026-01-01', valor: 0}; });
   return {schema: 3, revisao: 0, atualizadoEm: '', config: {cartao: 'Cartão Nubank Dany', saldos},
-    lancamentos: [], servicos: [], contatos: [], contas: [], checklist: [], iptv: [], simulacoes: [], importacoes: [], historico: []};
+    lancamentos: [], servicos: [], contatos: [], contas: [], checklist: [], iptv: [], simulacoes: [], recibos: [], importacoes: [], historico: []};
 }
 function ler_() {
   const pasta = pasta_();
@@ -66,6 +70,8 @@ function ler_() {
     if (!Object.prototype.hasOwnProperty.call(db, 'simulacoes')) db.simulacoes = [];
     db.schema = 3;
   }
+  // Coleção aditiva (recibos): bases anteriores recebem lista vazia somente em memória.
+  if (db && db.schema === 3 && !Object.prototype.hasOwnProperty.call(db, 'recibos')) db.recibos = [];
   validarEstado_(db);
   if (db.revisao !== ref.revisao) throw new Error('Revisão do arquivo diverge do ponteiro. Preserve os backups.');
   return db;
@@ -89,6 +95,7 @@ function validarEstado_(db) {
       Object.keys(normal).forEach(k => {
         if (r[k] !== normal[k]) throw new Error('Campo persistido inválido: ' + k + '. Preserve as versões anteriores.');
       });
+      if (c === 'lancamentos' && r.anexos !== undefined) validarAnexos_(r.anexos);
       if (c === 'lancamentos' && r.origem === 'servicos') {
         if (!Array.isArray(r.itens) || !r.chave || r.itens.reduce((s, i) => s + inteiro_(i.valor, 0, 100000000000), 0) !== r.valor) {
           throw new Error('Subtotal de serviços divergente.');
@@ -96,6 +103,54 @@ function validarEstado_(db) {
       }
     });
   });
+}
+function validarAnexos_(anexos) {
+  if (!Array.isArray(anexos) || anexos.length > CP.anexoMaxPorLancamento) throw new Error('Anexos inválidos ou acima do limite.');
+  anexos.forEach(a => {
+    if (!a || typeof a !== 'object') throw new Error('Anexo inválido.');
+    texto_(a.id, 150, true); texto_(a.nome, 200, true); opcao_(a.mime, CP.anexoTipos); data_(a.data);
+    if (!url_(a.url)) throw new Error('Anexo sem link.');
+  });
+}
+function pastaComprovantes_() {
+  const props = PropertiesService.getScriptProperties();
+  const raiz = pasta_();
+  let id = props.getProperty('CP_COMPROVANTES_ID');
+  let pasta = null;
+  if (id) {
+    pasta = privado_(DriveApp.getFolderById(id));
+    const pais = pasta.getParents();
+    let filha = false;
+    while (pais.hasNext()) if (pais.next().getId() === raiz.getId()) filha = true;
+    if (!filha) throw new Error('Pasta de comprovantes fora da pasta do sistema.');
+  } else {
+    pasta = privado_(raiz.createFolder('Comprovantes - Edificio Lisboa'));
+    props.setProperty('CP_COMPROVANTES_ID', pasta.getId());
+  }
+  return pasta;
+}
+function assinaturaArquivo_(bytes, mime) {
+  const b = bytes.map(x => (x + 256) % 256);
+  if (mime === 'application/pdf') return b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46;
+  if (mime === 'image/jpeg') return b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF;
+  return b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47;
+}
+// Cria o arquivo privado do comprovante. Retorna {arquivo, anexo}; quem chama remove o arquivo se a gravação falhar.
+function criarAnexo_(l, pedido) {
+  if (l.escopo !== 'condominio') throw new Error('Anexos de comprovantes são permitidos somente no Edifício Lisboa.');
+  if (l.origem === 'servicos') throw new Error('Totais de serviços não recebem anexos.');
+  if ((l.anexos || []).length >= CP.anexoMaxPorLancamento) throw new Error('Limite de ' + CP.anexoMaxPorLancamento + ' anexos por lançamento.');
+  const mime = opcao_(pedido.mime, CP.anexoTipos);
+  const dados = texto_(pedido.dados, Math.ceil(CP.anexoMaxBytes * 4 / 3) + 8, true);
+  if (!new RegExp('^[A-Za-z0-9+/]+={0,2}$').test(dados)) throw new Error('Arquivo inválido.');
+  const bytes = Utilities.base64Decode(dados);
+  if (!bytes.length || bytes.length > CP.anexoMaxBytes) throw new Error('Arquivo vazio ou acima de 3 MB.');
+  if (!assinaturaArquivo_(bytes, mime)) throw new Error('O conteúdo do arquivo não corresponde ao tipo informado (PDF, JPG ou PNG).');
+  const original = texto_(pedido.nome, 150, true).replace(new RegExp('[\\\\/:*?"<>|\\u0000-\\u001f]', 'g'), '-');
+  const nome = (l.pagamento || l.competencia) + ' - ' + l.id.slice(0, 8) + ' - ' + original;
+  const arquivo = pastaComprovantes_().createFile(Utilities.newBlob(bytes, mime, nome));
+  try { privado_(arquivo); } catch (err) { arquivo.setTrashed(true); throw err; }
+  return {arquivo, anexo: {id: arquivo.getId(), nome: original, mime, data: hoje_(), url: arquivo.getUrl()}};
 }
 function gravar_(db, acao) {
   validarEstado_(db);
@@ -205,6 +260,12 @@ function normalizar_(colecao, p, db) {
     base.data = data_(p.data);
     base.saldoBase = inteiro_(p.saldoBase,-1000000000000000,1000000000000000);
     if (base.data > hoje_()) throw new Error('Data de referência da simulação não pode ser futura.');
+  } else if (colecao === 'recibos') {
+    Object.assign(base, {tipo: opcao_(p.tipo, ['recebimento', 'pagamento']), documento: texto_(p.documento, 40, false),
+      unidade: texto_(p.unidade, 100, false), valor: inteiro_(p.valor, 1, 100000000000), referente: texto_(p.referente, 300, true),
+      data: data_(p.data), forma: texto_(p.forma, 60, false), numero: inteiro_(p.numero, 1, 999999),
+      status: opcao_(p.status, ['emitido', 'cancelado']), lancamentoId: texto_(p.lancamentoId, 150, false)});
+    if (base.data > hoje_()) throw new Error('A data do recibo não pode ser futura.');
   } else throw new Error('Coleção inválida.');
   return base;
 }
@@ -214,6 +275,43 @@ function saldoAtualCondominio_(db, data) {
   const saldo = db.lancamentos.filter(l=>l.escopo==='condominio' && l.pagamento && l.pagamento>=inicio.data && l.pagamento<=data)
     .reduce((total,l)=>total+(l.tipo==='entrada'?l.valor:-l.valor),inicio.valor);
   return inteiro_(saldo,-1000000000000000,1000000000000000);
+}
+// Assinatura do síndico: PNG já tratado no navegador, guardado só na pasta privada do sistema (nunca no código/repositório).
+function arquivoAssinatura_() {
+  const id = PropertiesService.getScriptProperties().getProperty('CP_ASSINATURA_ID');
+  if (!id) return null;
+  const arquivo = privado_(DriveApp.getFileById(id)), pasta = pasta_(), pais = arquivo.getParents();
+  let pertence = false;
+  while (pais.hasNext()) if (pais.next().getId() === pasta.getId()) pertence = true;
+  if (!pertence) throw new Error('Arquivo da assinatura fora da pasta do sistema.');
+  return arquivo;
+}
+function obterAssinatura() {
+  autorizar_();
+  const arquivo = arquivoAssinatura_();
+  if (!arquivo) return '';
+  if (arquivo.getSize() > CP.assinaturaMaxBytes) throw new Error('Arquivo da assinatura acima do limite.');
+  return 'data:image/png;base64,' + Utilities.base64Encode(arquivo.getBlob().getBytes());
+}
+function salvarAssinatura(dados) {
+  return comLock_(() => {
+    const props = PropertiesService.getScriptProperties();
+    const anterior = arquivoAssinatura_();
+    if (dados === '' || dados == null) {
+      if (anterior) anterior.setTrashed(true);
+      props.deleteProperty('CP_ASSINATURA_ID');
+      return {ok: true};
+    }
+    const texto = texto_(dados, Math.ceil(CP.assinaturaMaxBytes * 4 / 3) + 40, true).replace(new RegExp('^data:image/png;base64,'), '');
+    if (!new RegExp('^[A-Za-z0-9+/]+={0,2}$').test(texto)) throw new Error('Imagem inválida.');
+    const bytes = Utilities.base64Decode(texto);
+    if (!bytes.length || bytes.length > CP.assinaturaMaxBytes || !assinaturaArquivo_(bytes, 'image/png')) throw new Error('Envie a assinatura tratada em PNG, até 1 MB.');
+    const arquivo = pasta_().createFile(Utilities.newBlob(bytes, 'image/png', 'Assinatura - sindico - ' + hoje_() + '.png'));
+    try { privado_(arquivo); } catch (err) { arquivo.setTrashed(true); throw err; }
+    props.setProperty('CP_ASSINATURA_ID', arquivo.getId());
+    if (anterior) anterior.setTrashed(true);
+    return {ok: true};
+  });
 }
 function consultarSistema(ano) {
   autorizar_();
@@ -229,6 +327,7 @@ function alterarSistema(pedido) {
     const db = ler_();
     if (pedido.revisao !== db.revisao) throw new Error('Dados alterados em outra aba ou operação já concluída. Atualize e confira antes de repetir.');
     const acao = pedido.acao;
+    let criado = null;
     if (acao === 'salvar') {
       const c = opcao_(pedido.colecao, CP.colecoes);
       let p = pedido.registro || {};
@@ -240,12 +339,31 @@ function alterarSistema(pedido) {
         // Nunca confiar no saldo enviado pelo navegador. Editar/salvar atualiza a referência.
         p = Object.assign({},p,{data,saldoBase});
       }
+      if (c === 'recibos') {
+        // Numeração e situação são controladas pelo servidor; recibos novos só nascem em gerarRecibos.
+        if (i < 0) throw new Error('Use a geração de recibos para criar um novo recibo.');
+        const atual = db.recibos[i];
+        if (atual.status === 'cancelado') throw new Error('Recibo cancelado não pode ser editado.');
+        p = Object.assign({}, p, {numero: atual.numero, status: atual.status, lancamentoId: atual.lancamentoId});
+      }
       const r = normalizar_(c, p, db);
       if (i < 0) db[c].push(r); else db[c][i] = Object.assign({}, db[c][i], r);
+    } else if (acao === 'anexar') {
+      const l = db.lancamentos.find(r => r.id === pedido.id);
+      if (!l) throw new Error('Lançamento não encontrado.');
+      criado = criarAnexo_(l, pedido);
+      l.anexos = (l.anexos || []).concat([criado.anexo]);
+    } else if (acao === 'removerAnexo') {
+      // Remove apenas o vínculo; o arquivo permanece na pasta privada de comprovantes.
+      const l = db.lancamentos.find(r => r.id === pedido.id);
+      if (!l || !(l.anexos || []).some(a => a.id === pedido.anexoId)) throw new Error('Anexo não encontrado.');
+      l.anexos = l.anexos.filter(a => a.id !== pedido.anexoId);
+      if (!l.anexos.length) delete l.anexos;
     } else if (acao === 'excluir') {
       const c = opcao_(pedido.colecao, CP.colecoes);
       const i = db[c].findIndex(r => r.id === pedido.id);
       if (i < 0) throw new Error('Registro não encontrado.');
+      if (c === 'recibos') throw new Error('Recibos não são excluídos: cancele o recibo para manter a numeração.');
       if (c === 'contatos' && db.contas.some(r => r.contatoId === pedido.id)) throw new Error('Contato vinculado a uma conta de serviço.');
       if (c === 'lancamentos' && db[c][i].origem === 'servicos') throw new Error('Total de serviços já gerado não pode ser excluído.');
       db[c].splice(i, 1);
@@ -303,6 +421,7 @@ function alterarSistema(pedido) {
         const chave = 'copia:' + l.id + ':' + destino;
         if (db.lancamentos.some(x => x.chave === chave)) return;
         const copia = Object.assign({}, l, {id: Utilities.getUuid(), competencia: destino, pagamento: '', chave, origem: 'copia'});
+        delete copia.anexos;
         copia.vencimento = l.vencimento ? diaNoMes_(destino, Number(l.vencimento.slice(-2))) : '';
         db.lancamentos.push(copia);
       });
@@ -316,8 +435,57 @@ function alterarSistema(pedido) {
       db.config = {cartao: texto_(c.cartao, 150, true), saldos};
     } else if (acao === 'importar') {
       aplicarImportacao_(db, pedido);
+    } else if (acao === 'gerarRecibos') {
+      const itens = pedido.itens;
+      if (!Array.isArray(itens) || !itens.length || itens.length > 100) throw new Error('Informe de 1 a 100 recibos por vez.');
+      let ultimo = db.recibos.reduce((m, r) => Math.max(m, r.numero), 0);
+      itens.forEach(p => {
+        if (!p || typeof p !== 'object') throw new Error('Recibo inválido.');
+        const lancamentoId = texto_(p.lancamentoId, 150, false);
+        if (lancamentoId) {
+          const l = db.lancamentos.find(x => x.id === lancamentoId);
+          if (!l || l.escopo !== 'condominio' || !l.pagamento) throw new Error('Lançamento do condomínio pago não encontrado para o recibo.');
+          if (db.recibos.some(x => x.lancamentoId === lancamentoId && x.status !== 'cancelado')) throw new Error('O lançamento "' + l.nome + '" já possui recibo. Atualize a página.');
+        }
+        db.recibos.push(normalizar_('recibos', Object.assign({}, p, {id: '', numero: ++ultimo, status: 'emitido', lancamentoId}), db));
+      });
+    } else if (acao === 'cancelarRecibo') {
+      const r = db.recibos.find(x => x.id === pedido.id);
+      if (!r) throw new Error('Recibo não encontrado.');
+      if (r.status === 'cancelado') throw new Error('Recibo já cancelado.');
+      const motivo = texto_(pedido.motivo, 200, true);
+      r.status = 'cancelado';
+      r.obs = texto_((r.obs ? r.obs + ' | ' : '') + 'Cancelado em ' + hoje_() + ': ' + motivo, 2000, true);
+    } else if (acao === 'excluirManuais') {
+      // Remove lançamentos manuais do condomínio apontados como duplicados do extrato. Nunca extrato nem serviços.
+      const ids = pedido.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || new Set(ids).size !== ids.length) throw new Error('Seleção inválida.');
+      ids.forEach(id => {
+        const l = db.lancamentos.find(r => r.id === id);
+        if (!l || l.escopo !== 'condominio' || l.origem === 'extrato' || l.origem === 'servicos') throw new Error('Lançamento não pode ser excluído por esta ação.');
+      });
+      db.lancamentos = db.lancamentos.filter(r => !ids.includes(r.id));
+    } else if (acao === 'finalidadeFavorecido') {
+      // Define categoria e finalidade de pagamentos já feitos a um favorecido, para o relatório explicar a despesa.
+      const ids = pedido.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || new Set(ids).size !== ids.length) throw new Error('Seleção inválida.');
+      const categoria = texto_(pedido.categoria, 100, true), obs = texto_(pedido.obs, 2000, true);
+      const alvos = ids.map(id => {
+        const l = db.lancamentos.find(r => r.id === id);
+        if (!l || l.escopo !== 'condominio' || l.tipo !== 'saida' || l.origem === 'servicos') throw new Error('Lançamento não pode ser alterado por esta ação.');
+        return l;
+      });
+      alvos.forEach(l => { l.categoria = categoria; l.obs = obs; });
+    } else if (acao === 'renomearCategoria') {
+      const de = texto_(pedido.de, 100, true), para = texto_(pedido.para, 100, true);
+      const alvos = db.lancamentos.filter(l => l.escopo === 'condominio' && l.categoria === de);
+      if (!alvos.length) throw new Error('Nenhum lançamento do condomínio com essa categoria.');
+      alvos.forEach(l => { l.categoria = para; });
+    } else if (acao === 'importarExtrato') {
+      aplicarExtrato_(db, pedido);
     } else throw new Error('Ação inválida.');
-    gravar_(db, acao);
+    try { gravar_(db, acao); }
+    catch (err) { if (criado) criado.arquivo.setTrashed(true); throw err; }
     return {revisao: db.revisao};
   });
 }

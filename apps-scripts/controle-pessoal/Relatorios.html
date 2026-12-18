@@ -29,6 +29,26 @@
       })().catch(err => { bibliotecas = null; throw err; });
       await bibliotecas;
     }
+    const navy = '#17304f';
+    // Marca vetorial: mesma geometria do SVG, sem imagens ou chamadas externas.
+    function marca(doc, x, y, tamanho) {
+      const s = tamanho / 64;
+      doc.setFillColor(navy); doc.roundedRect(x+s, y+s, 62*s, 62*s, 16*s, 16*s, 'F');
+      [[14,29,19,'#bfdbfe'],[25,22,26,'#7db4f5'],[36,15,33,'#4d91e8']].forEach(([a,b,h,cor]) => {
+        doc.setFillColor(cor); doc.roundedRect(x+a*s,y+b*s,7*s,h*s,2*s,2*s,'F');
+      });
+      doc.setLineCap('round'); doc.setLineJoin('round');
+      [[10,navy],[6,'#5ee0b5']].forEach(([w,cor]) => {
+        doc.setDrawColor(cor); doc.setLineWidth(w*s);
+        doc.line(x+27*s,y+29*s,x+36*s,y+38*s); doc.line(x+36*s,y+38*s,x+51*s,y+19*s);
+      });
+    }
+    // Desenha a assinatura digitalizada centralizada em cx, apoiada na linha y (base), dentro de largura × altura máximas.
+    function assinar(doc, imagem, cx, y, maxW, maxH) {
+      if (!imagem || !imagem.data || !imagem.w || !imagem.h) return;
+      const escala = Math.min(maxW / imagem.w, maxH / imagem.h), w = imagem.w * escala, h = imagem.h * escala;
+      doc.addImage(imagem.data, 'PNG', cx - w / 2, y - h + 2.5, w, h, 'assinatura-sindico', 'FAST');
+    }
     function capturar(conteudo, opcoes) {
       function conteudoTexto(el) {
         const copia = el.cloneNode(true);
@@ -130,29 +150,50 @@
         }
         y += 5;
       }
-      // Marca vetorial: mesma geometria do SVG, sem imagens ou chamadas externas.
-      function logo(x, y, tamanho) {
-        const s = tamanho / 64;
-        doc.setFillColor(cores.navy); doc.roundedRect(x+s, y+s, 62*s, 62*s, 16*s, 16*s, 'F');
-        [[14,29,19,'#bfdbfe'],[25,22,26,'#7db4f5'],[36,15,33,'#4d91e8']].forEach(([a,b,h,cor]) => {
-          doc.setFillColor(cor); doc.roundedRect(x+a*s,y+b*s,7*s,h*s,2*s,2*s,'F');
+      if (modelo.assinaturas && modelo.assinaturas.length) {
+        espaco(60);
+        if (modelo.declaracao) paragrafo(modelo.declaracao, 9, cores.neutro);
+        y += 4;
+        doc.setFont('helvetica', modelo.localData ? 'bold' : 'normal'); doc.setFontSize(10); doc.setTextColor(cores.neutro);
+        doc.text(modelo.localData ? texto(modelo.localData) + '.' : 'Local e data: ______________________________, ____ de ______________ de ________',
+          largura / 2, y, {align: 'center'});
+        y += 26;
+        const n = modelo.assinaturas.length, gapA = 8, wA = n === 1 ? 90 : (util - (n - 1) * gapA) / n;
+        const x0 = n === 1 ? margem + (util - wA) / 2 : margem;
+        modelo.assinaturas.forEach((rotulo, i) => {
+          const x = x0 + i * (wA + gapA), sindico = /^Síndico/.test(rotulo) && modelo.sindico;
+          if (sindico) assinar(doc, modelo.sindico.imagem, x + wA / 2, y, Math.min(wA - 6, 62), 19);
+          doc.setDrawColor(cores.neutro); doc.setLineWidth(.3); doc.line(x, y, x + wA, y);
+          doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(cores.muted);
+          doc.text(texto(rotulo), x + wA / 2, y + 4.5, {align: 'center'});
+          doc.text(sindico ? texto(modelo.sindico.nome) : 'Nome / assinatura', x + wA / 2, y + 8.5, {align: 'center'});
         });
-        doc.setLineCap('round'); doc.setLineJoin('round');
-        [[10,cores.navy],[6,'#5ee0b5']].forEach(([w,cor]) => {
-          doc.setDrawColor(cor); doc.setLineWidth(w*s);
-          doc.line(x+27*s,y+29*s,x+36*s,y+38*s); doc.line(x+36*s,y+38*s,x+51*s,y+19*s);
-        });
+        y += 14;
       }
+      // Marca vetorial: mesma geometria do SVG, sem imagens ou chamadas externas.
+      function logo(x, y, tamanho) { marca(doc, x, y, tamanho); }
       const paginas = doc.getNumberOfPages();
       for (let p = 1; p <= paginas; p++) {
         doc.setPage(p); doc.setFillColor(cores.navy); doc.rect(0, 0, largura, 34, 'F');
-        logo(margem, 6, 22);
-        doc.setTextColor('#ffffff'); doc.setFont('helvetica', 'bold'); doc.setFontSize(17);
-        doc.text('Meu controle', margem + 29, 14);
-        doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
-        doc.text(texto(modelo.titulo), margem + 29, 22);
+        marca(doc, margem, 6, 22);
+        doc.setTextColor('#ffffff');
+        if (modelo.condominio) {
+          // PDFs do condomínio levam sempre nome, CNPJ e endereço no cabeçalho.
+          doc.setFont('helvetica', 'bold'); doc.setFontSize(14);
+          doc.text(texto(modelo.condominio.nome), margem + 29, 12);
+          doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
+          doc.text('CNPJ: ' + texto(modelo.condominio.cnpj), margem + 29, 18);
+          doc.text(doc.splitTextToSize(texto(modelo.condominio.endereco), largura - margem * 2 - 70)[0], margem + 29, 23);
+          doc.setTextColor('#bfdbfe'); doc.setFontSize(9);
+          doc.text(texto(modelo.titulo), margem + 29, 29.5);
+        } else {
+          doc.setFont('helvetica', 'bold'); doc.setFontSize(17);
+          doc.text('Meu controle', margem + 29, 14);
+          doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+          doc.text(texto(modelo.titulo), margem + 29, 22);
+        }
         doc.setTextColor('#bfdbfe'); doc.setFontSize(8);
-        doc.text('RELATÓRIO PRIVADO', largura - margem, 14, {align: 'right'});
+        doc.text(texto(modelo.selo) || 'RELATÓRIO PRIVADO', largura - margem, 14, {align: 'right'});
         doc.setDrawColor('#dae2ef'); doc.setLineWidth(.3); doc.line(margem, altura - 15, largura - margem, altura - 15);
         doc.setTextColor(cores.muted); doc.setFontSize(7);
         doc.text('Revisão ' + modelo.revisao + ' | Dados atualizados: ' + modelo.atualizadoEm, margem, altura - 10);
@@ -160,7 +201,66 @@
       }
       return doc;
     }
+    // Dois recibos por folha A4 (retrato), cada um com o cabeçalho do condomínio.
+    function renderizarRecibos(recibos, cond, sindico) {
+      const doc = new window.jspdf.jsPDF({orientation: 'portrait', unit: 'mm', format: 'a4', compress: true});
+      doc.setProperties({title: 'Recibos — ' + cond.nome, author: cond.nome, creator: 'Meu controle'});
+      const L = 210, mx = 14, w = L - mx * 2, h = 133, topos = [8, 154];
+      const c = {texto: '#1c2b40', muted: '#52647c'};
+      function recibo(r, y0) {
+        doc.setDrawColor(navy); doc.setLineWidth(.4); doc.roundedRect(mx, y0, w, h, 2, 2, 'S');
+        doc.setFillColor(navy); doc.roundedRect(mx, y0, w, 26, 2, 2, 'F'); doc.rect(mx, y0 + 12, w, 14, 'F');
+        marca(doc, mx + 4, y0 + 3, 20);
+        doc.setTextColor('#ffffff'); doc.setFont('helvetica', 'bold'); doc.setFontSize(13);
+        doc.text(texto(cond.nome), mx + 28, y0 + 9);
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
+        doc.text('CNPJ: ' + texto(cond.cnpj), mx + 28, y0 + 15);
+        doc.text(doc.splitTextToSize(texto(cond.endereco), w - 34)[0], mx + 28, y0 + 20.5);
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(12);
+        doc.text('RECIBO Nº ' + String(r.numero).padStart(4, '0'), mx + w - 5, y0 + 9, {align: 'right'});
+        doc.setTextColor(navy); doc.setFontSize(11);
+        doc.text(r.tipo === 'pagamento' ? 'RECIBO DE PAGAMENTO' : 'RECIBO DE RECEBIMENTO', mx + 6, y0 + 37);
+        doc.setDrawColor(navy); doc.setLineWidth(.4); doc.setFillColor('#f3f6fb'); doc.roundedRect(mx + w - 62, y0 + 30, 56, 11, 2, 2, 'FD');
+        doc.setFontSize(13); doc.setTextColor(c.texto); doc.text(texto(r.valorTexto), mx + w - 34, y0 + 37.5, {align: 'center'});
+        const docId = r.documento ? ', CPF/CNPJ nº ' + r.documento : '';
+        const corpo = r.tipo === 'pagamento'
+          ? 'Eu, ' + r.nome + docId + ', declaro ter recebido do ' + cond.nome + ', CNPJ ' + cond.cnpj + ', a importância de ' + r.valorTexto + ' (' + r.extenso + '), referente a ' + r.referente + ', recebida em ' + r.dataPagamento + '.'
+          : 'Recebemos de ' + r.nome + docId + (r.unidade ? ', unidade ' + r.unidade : '') + ', a importância de ' + r.valorTexto + ' (' + r.extenso + '), referente a ' + r.referente + ', paga em ' + r.dataPagamento + '.';
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(10.5); doc.setTextColor(c.texto);
+        let y = y0 + 50;
+        doc.splitTextToSize(texto(corpo), w - 12).slice(0, 5).forEach(l => { doc.text(l, mx + 6, y); y += 5.2; });
+        y += 2; doc.setFontSize(9.5); doc.setTextColor(c.muted);
+        if (r.forma) { doc.text('Forma de pagamento: ' + texto(r.forma), mx + 6, y); y += 5; }
+        if (r.obs) doc.splitTextToSize('Observações: ' + texto(r.obs), w - 12).slice(0, 2).forEach(l => { doc.text(l, mx + 6, y); y += 4.6; });
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(c.texto);
+        doc.text(texto(cond.cidade) + ', ' + texto(r.dataEmissao) + '.', mx + w / 2, y0 + h - 42, {align: 'center'});
+        doc.setFont('helvetica', 'normal');
+        const sx = mx + w / 2 - 45, linhaY = y0 + h - 20, pelo = r.tipo !== 'pagamento';
+        // No recibo de recebimento quem assina é o síndico; no de pagamento, quem recebeu o valor.
+        if (pelo && sindico) assinar(doc, sindico.imagem, mx + w / 2, linhaY, 62, 18);
+        doc.setDrawColor(c.texto); doc.setLineWidth(.3); doc.line(sx, linhaY, sx + 90, linhaY);
+        doc.setFontSize(9); doc.setFont('helvetica', 'bold'); doc.setTextColor(c.texto);
+        doc.text(texto(pelo ? (sindico && sindico.nome) || cond.nome : r.nome), mx + w / 2, y0 + h - 15.5, {align: 'center'});
+        doc.setFont('helvetica', 'normal'); doc.setTextColor(c.muted); doc.setFontSize(8);
+        doc.text(pelo ? 'Síndico(a) · ' + cond.nome : 'Assinatura de quem recebeu', mx + w / 2, y0 + h - 11.5, {align: 'center'});
+        doc.setFontSize(7); doc.text('Recibo nº ' + String(r.numero).padStart(4, '0') + ' · Emitido pelo sistema em ' + texto(r.emitidoEm), mx + 6, y0 + h - 4);
+        if (r.status === 'cancelado') {
+          doc.setFont('helvetica', 'bold'); doc.setFontSize(46); doc.setTextColor('#e8a4a9');
+          doc.text('CANCELADO', mx + w / 2, y0 + h / 2 + 12, {align: 'center', angle: 18});
+        }
+      }
+      recibos.forEach((r, i) => {
+        if (i && i % 2 === 0) doc.addPage();
+        recibo(r, topos[i % 2]);
+        if (i % 2 === 0 && i < recibos.length - 1) {
+          doc.setDrawColor('#9aa8bd'); doc.setLineWidth(.2); doc.setLineDashPattern([2, 2], 0);
+          doc.line(mx, 148.5, L - mx, 148.5); doc.setLineDashPattern([], 0);
+        }
+      });
+      return doc;
+    }
     async function gerar(modelo) { await carregarBibliotecas(); return renderizar(modelo); }
-    return {capturar, gerar, renderizar};
+    async function gerarRecibos(recibos, cond, sindico) { await carregarBibliotecas(); return renderizarRecibos(recibos, cond, sindico); }
+    return {capturar, gerar, renderizar, gerarRecibos};
   })();
 </script>
