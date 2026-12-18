@@ -633,9 +633,11 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.driver.execute_script("return ultimoPedido.escopo"), "diego")
         self.assertEqual(self.driver.execute_script("return mockDB.lancamentos.find(l=>l.id==='outro').pagamento"), "")
         self.assertEqual(self.driver.execute_script("return mockDB.lancamentos.find(l=>l.id==='iris').pagamento"), "")
-        self.assertFalse(self.driver.find_element(By.CSS_SELECTOR, '[data-acao="pagamento-todos"]').is_enabled())
+        # Sem pendentes no filtro, a barra de baixa e a coluna de seleção não são exibidas.
+        self.assertEqual(len(self.driver.find_elements(By.CSS_SELECTOR, '[data-acao="pagamento-todos"]')), 0)
+        self.assertIn("já estão pagos", self.driver.find_element(By.ID, "conteudo").text)
         Select(self.driver.find_element(By.ID, "status-filtro")).select_by_value("ok")
-        self.assertFalse(self.driver.find_element(By.CSS_SELECTOR, '[data-acao="pagamento-todos"]').is_enabled())
+        self.assertEqual(len(self.driver.find_elements(By.CSS_SELECTOR, '[data-acao="pagamento-todos"]')), 0)
         self.pagina("config")
         self.driver.find_element(By.CSS_SELECTOR, '[data-acao="configurar"]').click()
         self.assertEqual(self.driver.execute_script("return getComputedStyle(document.getElementById('editor')).backgroundColor"), "rgb(255, 255, 255)")
