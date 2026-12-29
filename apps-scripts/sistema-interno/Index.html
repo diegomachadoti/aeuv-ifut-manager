@@ -12281,6 +12281,8 @@
         ? '<a class="botao-apoio" href="' + escapar(associados.planilhaUrl) + '" target="_blank" rel="noopener">Abrir planilha</a>'
         : '';
 
+      const relatorio = '<button type="button" class="botao-apoio" id="relatorioAssociados">Relat&oacute;rio de associa&ccedil;&atilde;o</button>';
+
       const painel = '<div id="painelAssociados">'
         + '<div class="resumo" id="resumoAssociados"></div>'
         + '<div class="filtros">'
@@ -12288,7 +12290,7 @@
         + opcoesFiltroAssociados()
         + '</div>'
         + '<div class="barra-acoes">'
-        + '<span class="espaco"></span>' + novo + planilha
+        + '<span class="espaco"></span>' + relatorio + novo + planilha
         + '</div>'
         + '<div class="tabela-rolagem"><table class="associados">'
         + '<thead><tr><th>Equipe</th><th>Situação</th><th>Representante</th>'
@@ -12297,7 +12299,7 @@
         + '</div>';
 
       const vazio = '<div id="painelAssociados">'
-        + '<div class="barra-acoes"><span class="espaco"></span>' + novo + planilha + '</div>'
+        + '<div class="barra-acoes"><span class="espaco"></span>' + relatorio + novo + planilha + '</div>'
         + '<div class="vazio">Nenhuma equipe associada cadastrada at&eacute; o momento.'
         + (associados.podeEditar ? ' Use o bot&atilde;o acima para come&ccedil;ar.' : '')
         + '</div></div>';
@@ -12310,6 +12312,31 @@
 
         document.getElementById('buscaAssociados').addEventListener('input', filtrarAssociados);
         document.getElementById('filtroStatus').addEventListener('change', filtrarAssociados);
+      }
+
+      const botaoRelatorio = document.getElementById('relatorioAssociados');
+
+      if (botaoRelatorio) {
+        botaoRelatorio.addEventListener('click', function () {
+          botaoRelatorio.disabled = true;
+          mostrarOverlayGlobal_('Gerando relatório...');
+          google.script.run
+            .withSuccessHandler(function (dados) {
+              removerOverlayGlobal_();
+              botaoRelatorio.disabled = false;
+              try {
+                baixarPdfBase64_(dados, 'relatorio-associacao.pdf');
+              } catch (erro) {
+                alert(erro && erro.message ? erro.message : String(erro));
+              }
+            })
+            .withFailureHandler(function (erro) {
+              removerOverlayGlobal_();
+              botaoRelatorio.disabled = false;
+              alert(erro && erro.message ? erro.message : String(erro));
+            })
+            .gerarRelatorioAssociacao();
+        });
       }
 
       const botaoNovo = document.getElementById('novoAssociado');
@@ -12712,9 +12739,21 @@
       if (!associados.podeExcluir || !registro) return;
       const botao = document.getElementById('excluirAssociado');
       if (!botao || botao.disabled) return;
-      if (!window.confirm('Excluir o cadastro de associado da equipe "' + registro.equipe
-        + '"? Esta ação não pode ser desfeita. A equipe e os arquivos do Drive serão mantidos.')) return;
+      confirmarDialogo_({
+        titulo: 'Excluir associado?',
+        mensagem: 'Deseja excluir o cadastro de associado da equipe "' + registro.equipe
+          + '"? Esta ação não pode ser desfeita. A equipe e os arquivos do Drive serão mantidos.',
+        confirmar: 'Excluir associado',
+        cancelar: 'Cancelar',
+        perigo: true,
+        origemFoco: botao
+      }).then(function (confirmado) {
+        if (!confirmado || moduloAtual !== 'associados' || !botao.isConnected || botao.disabled) return;
+        executarExclusaoAssociado_(registro);
+      });
+    }
 
+    function executarExclusaoAssociado_(registro) {
       const aviso = document.getElementById('avisoAssociado');
       const botoes = Array.from(document.querySelectorAll('#areaAssociados .acoes-formulario button')).map(function (item) {
         const estado = { botao: item, disabled: item.disabled };

@@ -14667,6 +14667,81 @@ function gerarCertificadoAssociado(payload) {
 }
 
 /**
+ * Relatório (PDF) das equipes associadas e pendentes.
+ * Associadas: situação Ativo. Pendentes: situação Pendente, mais as equipes
+ * da lista oficial que ainda não têm cadastro. Suspensas e inativas aparecem
+ * numa seção própria, para o total fechar com a lista de equipes.
+ */
+function gerarRelatorioAssociacao() {
+  const sessao = sessaoAssociados_();
+  if (perfilDaEquipe_(sessao.usuario.perfil)) {
+    throw new Error('O seu perfil não pode gerar o relatório geral de associados.');
+  }
+
+  const registros = abaAssociados_().getDataRange().getValues().slice(1)
+    .map(function (linha) { return linhaParaAssociado_(linha); })
+    .filter(function (r) { return r && r.equipe; });
+
+  const cadastradas = {};
+  registros.forEach(function (r) { cadastradas[chaveEquipe_(r.equipe)] = true; });
+
+  const semCadastro = obterEquipes_().filter(function (nome) {
+    return !cadastradas[chaveEquipe_(nome)];
+  });
+
+  const porNome = function (a, b) { return String(a.equipe).localeCompare(String(b.equipe), 'pt-BR'); };
+  const ativas = registros.filter(function (r) { return r.status === 'ativo'; }).sort(porNome);
+  const pendentes = registros.filter(function (r) { return r.status === 'pendente'; }).sort(porNome);
+  const outras = registros.filter(function (r) { return r.status !== 'ativo' && r.status !== 'pendente'; }).sort(porNome);
+  const totalPendentes = pendentes.length + semCadastro.length;
+
+  const e = escaparHtmlDoc_;
+  const nomeStatus = function (id) {
+    const s = ASSOCIADOS_STATUS.filter(function (x) { return x.id === id; })[0];
+    return s ? s.nome : id;
+  };
+  const tabela = function (lista, comStatus) {
+    if (!lista.length) return '<p class="linha">Nenhuma equipe.</p>';
+    return '<table class="tab"><thead><tr><th>Equipe</th>' + (comStatus ? '<th>Situação</th>' : '')
+      + '<th>Representante</th><th>Exercício</th><th>Docs. pendentes</th></tr></thead><tbody>'
+      + lista.map(function (r) {
+        return '<tr><td>' + e(r.equipe) + '</td>' + (comStatus ? '<td>' + e(nomeStatus(r.status)) + '</td>' : '')
+          + '<td>' + e(r.nome || '—') + '</td><td>' + e(r.exercicioFiliacao || '—') + '</td>'
+          + '<td>' + (r.pendencias ? e(r.pendencias) : '—') + '</td></tr>';
+      }).join('') + '</tbody></table>';
+  };
+
+  const layout = layoutDocumentoFiliacao_({ cabecalho: 'Filiação de Equipes · AEUV' });
+  const css = layout.css.replace('</style>',
+    '.tab { width: 100%; border-collapse: collapse; font-size: 10pt; }'
+    + '.tab th { background: #eaf1fb; color: #0B3D91; text-align: left; }'
+    + '.tab th, .tab td { border: 1px solid #d1d5db; padding: 4px 6px; }</style>');
+  const html = '<!DOCTYPE html><html><head><meta charset="utf-8">' + css + '</head><body>'
+    + layout.topo
+    + '<h1 class="doc">RELATÓRIO DE ASSOCIAÇÃO DE EQUIPES</h1>'
+    + '<p class="subtitulo">Emitido em ' + e(Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm')) + '</p>'
+    + '<div class="destaque"><b>Associadas (ativas):</b> ' + ativas.length
+    + ' &nbsp;|&nbsp; <b>Pendentes:</b> ' + totalPendentes
+    + ' (' + pendentes.length + ' com cadastro pendente, ' + semCadastro.length + ' sem cadastro)'
+    + (outras.length ? ' &nbsp;|&nbsp; <b>Suspensas/inativas:</b> ' + outras.length : '') + '</div>'
+    + '<div class="secao">EQUIPES ASSOCIADAS (' + ativas.length + ')</div>' + tabela(ativas, false)
+    + '<div class="secao">EQUIPES PENDENTES (' + totalPendentes + ')</div>'
+    + (pendentes.length ? '<p class="linha"><b>Cadastro com situação Pendente</b></p>' + tabela(pendentes, false) : '')
+    + '<p class="linha"><b>Sem cadastro de associado</b></p>'
+    + (semCadastro.length
+      ? '<ul>' + semCadastro.map(function (n) { return '<li>' + e(n) + '</li>'; }).join('') + '</ul>'
+      : '<p class="linha">Nenhuma equipe.</p>')
+    + (outras.length ? '<div class="secao">SUSPENSAS / INATIVAS (' + outras.length + ')</div>' + tabela(outras, true) : '')
+    + '<div class="rodape">' + e(ASSOCIACAO_NOME) + ' · Relatório de associação</div>'
+    + '</body></html>';
+
+  const nomeArquivo = nomeArquivoDocumento_('Relatorio de associacao - '
+    + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd'));
+  const pdf = Utilities.newBlob(html, 'text/html', 'relatorio.html').getAs('application/pdf').setName(nomeArquivo);
+  return { nome: nomeArquivo, mimeType: 'application/pdf', base64: Utilities.base64Encode(pdf.getBytes()) };
+}
+
+/**
  * Gera o Recibo de filiação (PDF). Numeração 1-para-1 por equipe: grava o número
  * no cadastro na primeira geração e o reutiliza nas próximas (atualização).
  * @param {Object} payload
